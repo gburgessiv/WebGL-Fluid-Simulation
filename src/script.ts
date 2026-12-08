@@ -26,6 +26,9 @@ SOFTWARE.
 
 // Simulation section
 
+type WebGLContext = WebGL2RenderingContext | WebGLRenderingContext;
+type UniformMap = Record<string, WebGLUniformLocation | null>;
+
 interface RGBColor {
     r: number;
     g: number;
@@ -38,9 +41,9 @@ interface TextureFormat {
 }
 
 interface WebGLExtensions {
-    formatRGBA: TextureFormat | null;
-    formatRG: TextureFormat | null;
-    formatR: TextureFormat | null;
+    formatRGBA: TextureFormat;
+    formatRG: TextureFormat;
+    formatR: TextureFormat;
     halfFloatTexType: number;
     supportLinearFiltering: OES_texture_float_linear | OES_texture_half_float_linear | null;
 }
@@ -65,6 +68,18 @@ interface DoubleFBO {
     swap(): void;
 }
 
+interface Framebuffers {
+    dye: DoubleFBO;
+    velocity: DoubleFBO;
+    divergence: FBO;
+    curl: FBO;
+    pressure: DoubleFBO;
+    bloom: FBO;
+    bloomFramebuffers: FBO[];
+    sunrays: FBO;
+    sunraysTemp: FBO;
+}
+
 interface DitheringTexture {
     texture: WebGLTexture | null;
     width: number;
@@ -72,17 +87,17 @@ interface DitheringTexture {
     attach(id: number): number;
 }
 
-interface PointerData {
-    id: number;
-    texcoordX: number;
-    texcoordY: number;
-    prevTexcoordX: number;
-    prevTexcoordY: number;
-    deltaX: number;
-    deltaY: number;
-    down: boolean;
-    moved: boolean;
-    color: any; // TODO(ts): pointerPrototype initializes color to [30, 0, 300] array before generateColor() assigns RGBColor
+class Pointer {
+    id = -1;
+    texcoordX = 0;
+    texcoordY = 0;
+    prevTexcoordX = 0;
+    prevTexcoordY = 0;
+    deltaX = 0;
+    deltaY = 0;
+    down = false;
+    moved = false;
+    color: RGBColor = { r: 0, g: 0, b: 0 };
 }
 
 interface StrokePoint {
@@ -105,12 +120,6 @@ interface Stroke extends StrokeOptions {
     prevY: number;
 }
 
-interface DragBurstState {
-    pendingDrags: number;
-    burstIndex: number;
-    hues: number[] | null;
-}
-
 interface DragBurstArcOptions {
     name: string;
     durationRange: [number, number];
@@ -124,19 +133,21 @@ interface DragBurstArcOptions {
     makePalette(count: number): number[];
 }
 
+interface ActiveArc {
+    isBusy(): boolean;
+    step(): number;
+}
+
 interface ArcDef {
     name: string;
     durationRange: [number, number];
-    init?(): any; // TODO(ts): strongly type per-arc state instead of any
-    isBusy?(state: any): boolean; // TODO(ts): strongly type per-arc state instead of any
-    update(state: any): number; // TODO(ts): strongly type per-arc state instead of any
+    create(): ActiveArc;
 }
 
 interface ContinuousArcInstance {
-    def: ArcDef;
+    arc: ActiveArc;
     remaining: number;
     cooldown: number;
-    state: any; // TODO(ts): strongly type per-arc state instead of any
 }
 
 const canvas = document.getElementsByTagName('canvas')[0];
@@ -170,29 +181,15 @@ let config = {
     SUNRAYS: true,
     SUNRAYS_RESOLUTION: 196,
     SUNRAYS_WEIGHT: 1.0,
-}
+};
 
-// TODO(ts): convert pointerPrototype constructor function to a Pointer class with RGBColor
-function pointerPrototype (this: any) {
-    this.id = -1;
-    this.texcoordX = 0;
-    this.texcoordY = 0;
-    this.prevTexcoordX = 0;
-    this.prevTexcoordY = 0;
-    this.deltaX = 0;
-    this.deltaY = 0;
-    this.down = false;
-    this.moved = false;
-    this.color = [30, 0, 300];
-}
-
-let pointers: PointerData[] = [];
+let pointers: Pointer[] = [];
 let splatStack: number[] = [];
 let continuousArc: ContinuousArcInstance | null = null;
 let continuousArcHandoffTimer = 0.0;
 let lastContinuousArcIndex = -1;
 let activeStrokes: Stroke[] = [];
-pointers.push(new (pointerPrototype as any)()); // TODO(ts): use new Pointer()
+pointers.push(new Pointer());
 
 const { gl, ext } = getWebGLContext(canvas);
 
@@ -206,46 +203,52 @@ if (!ext.supportLinearFiltering) {
     config.SUNRAYS = false;
 }
 
-startGUI();
+function getWebGLContext (canvas: HTMLCanvasElement): { gl: WebGLContext; ext: WebGLExtensions } {
+    const params: WebGLContextAttributes = { alpha: true, depth: false, stencil: false, antialias: false, preserveDrawingBuffer: false };
 
-function getWebGLContext (canvas: HTMLCanvasElement): { gl: any; ext: WebGLExtensions } {
-    const params = { alpha: true, depth: false, stencil: false, antialias: false, preserveDrawingBuffer: false };
-
-    // TODO(ts): narrow WebGL2RenderingContext | WebGLRenderingContext and guard null gl/halfFloat
-    let gl: any = canvas.getContext('webgl2', params);
-    const isWebGL2 = !!gl;
-    if (!isWebGL2)
-        gl = canvas.getContext('webgl', params) || canvas.getContext('experimental-webgl', params);
-
-    let halfFloat: any;
-    let supportLinearFiltering;
-    if (isWebGL2) {
-        gl.getExtension('EXT_color_buffer_float');
-        supportLinearFiltering = gl.getExtension('OES_texture_float_linear');
-    } else {
-        halfFloat = gl.getExtension('OES_texture_half_float');
-        supportLinearFiltering = gl.getExtension('OES_texture_half_float_linear');
-    }
-
-    gl.clearColor(0.0, 0.0, 0.0, 1.0);
-
-    const halfFloatTexType: number = isWebGL2 ? gl.HALF_FLOAT : halfFloat.HALF_FLOAT_OES;
+    const gl2 = canvas.getContext('webgl2', params);
+    let gl: WebGLContext;
+    let halfFloatTexType: number;
+    let supportLinearFiltering: OES_texture_float_linear | OES_texture_half_float_linear | null;
     let formatRGBA: TextureFormat | null;
     let formatRG: TextureFormat | null;
     let formatR: TextureFormat | null;
 
-    if (isWebGL2)
-    {
-        formatRGBA = getSupportedFormat(gl, gl.RGBA16F, gl.RGBA, halfFloatTexType);
-        formatRG = getSupportedFormat(gl, gl.RG16F, gl.RG, halfFloatTexType);
-        formatR = getSupportedFormat(gl, gl.R16F, gl.RED, halfFloatTexType);
+    if (gl2 != null) {
+        gl = gl2;
+        gl2.getExtension('EXT_color_buffer_float');
+        supportLinearFiltering = gl2.getExtension('OES_texture_float_linear');
+
+        halfFloatTexType = gl2.HALF_FLOAT;
+        formatRGBA = getSupportedFormat(gl2, gl2.RGBA16F, gl2.RGBA, halfFloatTexType);
+        formatRG = getSupportedFormat(gl2, gl2.RG16F, gl2.RG, halfFloatTexType);
+        formatR = getSupportedFormat(gl2, gl2.R16F, gl2.RED, halfFloatTexType);
+    } else {
+        const gl1 = canvas.getContext('webgl', params) ||
+            (canvas.getContext('experimental-webgl', params) as WebGLRenderingContext | null);
+        if (gl1 == null)
+            throw new Error('WebGL is not supported');
+
+        gl = gl1;
+        const halfFloat = gl1.getExtension('OES_texture_half_float');
+        if (halfFloat == null)
+            throw new Error('OES_texture_half_float extension is not supported');
+
+        supportLinearFiltering = gl1.getExtension('OES_texture_half_float_linear');
+
+        halfFloatTexType = halfFloat.HALF_FLOAT_OES;
+        const rgbaFormat = supportRenderTextureFormat(gl1, gl1.RGBA, gl1.RGBA, halfFloatTexType)
+            ? { internalFormat: gl1.RGBA, format: gl1.RGBA }
+            : null;
+        formatRGBA = rgbaFormat;
+        formatRG = rgbaFormat;
+        formatR = rgbaFormat;
     }
-    else
-    {
-        formatRGBA = getSupportedFormat(gl, gl.RGBA, gl.RGBA, halfFloatTexType);
-        formatRG = getSupportedFormat(gl, gl.RGBA, gl.RGBA, halfFloatTexType);
-        formatR = getSupportedFormat(gl, gl.RGBA, gl.RGBA, halfFloatTexType);
-    }
+
+    gl.clearColor(0.0, 0.0, 0.0, 1.0);
+
+    if (formatRGBA == null || formatRG == null || formatR == null)
+        throw new Error('Required WebGL render texture formats are not supported');
 
     return {
         gl,
@@ -259,8 +262,7 @@ function getWebGLContext (canvas: HTMLCanvasElement): { gl: any; ext: WebGLExten
     };
 }
 
-// TODO(ts): type gl as WebGL2RenderingContext | WebGLRenderingContext
-function getSupportedFormat (gl: any, internalFormat: number, format: number, type: number): TextureFormat | null
+function getSupportedFormat (gl: WebGL2RenderingContext, internalFormat: number, format: number, type: number): TextureFormat | null
 {
     if (!supportRenderTextureFormat(gl, internalFormat, format, type))
     {
@@ -278,11 +280,10 @@ function getSupportedFormat (gl: any, internalFormat: number, format: number, ty
     return {
         internalFormat,
         format
-    }
+    };
 }
 
-// TODO(ts): type gl as WebGL2RenderingContext | WebGLRenderingContext
-function supportRenderTextureFormat (gl: any, internalFormat: number, format: number, type: number): boolean {
+function supportRenderTextureFormat (gl: WebGLContext, internalFormat: number, format: number, type: number): boolean {
     let texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -342,15 +343,13 @@ function isMobile (): boolean {
 
 function captureScreenshot () {
     let res = getResolution(config.CAPTURE_RESOLUTION);
-    // TODO(ts): guard null ext.formatRGBA
-    let target = createFBO(res.width, res.height, ext.formatRGBA!.internalFormat, ext.formatRGBA!.format, ext.halfFloatTexType, gl.NEAREST);
+    let target = createFBO(res.width, res.height, ext.formatRGBA.internalFormat, ext.formatRGBA.format, ext.halfFloatTexType, gl.NEAREST);
     render(target);
 
-    // TODO(ts): split Float32Array and Uint8Array variables instead of reusing texture
-    let texture: any = framebufferToTexture(target);
-    texture = normalizeTexture(texture, target.width, target.height);
+    let rawTexture = framebufferToTexture(target);
+    let normalizedTexture = normalizeTexture(rawTexture, target.width, target.height);
 
-    let captureCanvas = textureToCanvas(texture, target.width, target.height);
+    let captureCanvas = textureToCanvas(normalizedTexture, target.width, target.height);
     let datauri = captureCanvas.toDataURL();
     downloadURI('fluid.png', datauri);
     URL.revokeObjectURL(datauri);
@@ -390,7 +389,9 @@ function clamp01 (input: number): number {
 
 function textureToCanvas (texture: Uint8Array, width: number, height: number): HTMLCanvasElement {
     let captureCanvas = document.createElement('canvas');
-    let ctx = captureCanvas.getContext('2d')!; // TODO(ts): guard null 2d context
+    let ctx = captureCanvas.getContext('2d');
+    if (ctx == null)
+        throw new Error('Failed to acquire 2D canvas context');
     captureCanvas.width = width;
     captureCanvas.height = height;
 
@@ -413,16 +414,16 @@ function downloadURI (filename: string, uri: string) {
 class Material {
     vertexShader: WebGLShader;
     fragmentShaderSource: string;
-    programs: any; // TODO(ts): replace array-as-map with Record<number, WebGLProgram>
+    programs: Record<number, WebGLProgram>;
     activeProgram: WebGLProgram | null;
-    uniforms: any; // TODO(ts): replace array-as-map with Record<string, WebGLUniformLocation | null>
+    uniforms: UniformMap;
 
     constructor (vertexShader: WebGLShader, fragmentShaderSource: string) {
         this.vertexShader = vertexShader;
         this.fragmentShaderSource = fragmentShaderSource;
-        this.programs = [];
+        this.programs = {};
         this.activeProgram = null;
-        this.uniforms = [];
+        this.uniforms = {};
     }
 
     setKeywords (keywords: string[]) {
@@ -450,11 +451,10 @@ class Material {
 }
 
 class Program {
-    uniforms: any; // TODO(ts): type as Record<string, WebGLUniformLocation | null>
+    uniforms: UniformMap;
     program: WebGLProgram;
 
     constructor (vertexShader: WebGLShader, fragmentShader: WebGLShader) {
-        this.uniforms = {};
         this.program = createProgram(vertexShader, fragmentShader);
         this.uniforms = getUniforms(this.program);
     }
@@ -464,9 +464,10 @@ class Program {
     }
 }
 
-// TODO(ts): guard null return from gl.createProgram()
 function createProgram (vertexShader: WebGLShader, fragmentShader: WebGLShader): WebGLProgram {
     let program = gl.createProgram();
+    if (program == null)
+        throw new Error('Failed to create WebGL program');
     gl.attachShader(program, vertexShader);
     gl.attachShader(program, fragmentShader);
     gl.linkProgram(program);
@@ -477,22 +478,23 @@ function createProgram (vertexShader: WebGLShader, fragmentShader: WebGLShader):
     return program;
 }
 
-function getUniforms (program: WebGLProgram): any {
-    // TODO(ts): replace array-as-map with Record<string, WebGLUniformLocation | null> and guard null getActiveUniform
-    let uniforms: any = [];
+function getUniforms (program: WebGLProgram): UniformMap {
+    let uniforms: UniformMap = {};
     let uniformCount = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
     for (let i = 0; i < uniformCount; i++) {
-        let uniformName = gl.getActiveUniform(program, i).name;
-        uniforms[uniformName] = gl.getUniformLocation(program, uniformName);
+        let info = gl.getActiveUniform(program, i);
+        if (info == null) continue;
+        uniforms[info.name] = gl.getUniformLocation(program, info.name);
     }
     return uniforms;
 }
 
-// TODO(ts): guard null return from gl.createShader()
 function compileShader (type: number, source: string, keywords?: string[] | null): WebGLShader {
     source = addKeywords(source, keywords);
 
     const shader = gl.createShader(type);
+    if (shader == null)
+        throw new Error('Failed to create WebGL shader');
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
 
@@ -500,7 +502,7 @@ function compileShader (type: number, source: string, keywords?: string[] | null
         console.trace(gl.getShaderInfoLog(shader));
 
     return shader;
-};
+}
 
 function addKeywords (source: string, keywords?: string[] | null): string {
     if (keywords == null) return source;
@@ -1036,17 +1038,6 @@ function CHECK_FRAMEBUFFER_STATUS () {
         console.trace("Framebuffer error: " + status);
 }
 
-// TODO(ts): avoid definite-assignment assertions on FBO globals initialized in initFramebuffers()
-let dye!: DoubleFBO;
-let velocity!: DoubleFBO;
-let divergence!: FBO;
-let curl!: FBO;
-let pressure!: DoubleFBO;
-let bloom!: FBO;
-let bloomFramebuffers: FBO[] = [];
-let sunrays!: FBO;
-let sunraysTemp!: FBO;
-
 let ditheringTexture = createTextureAsync('LDR_LLL1_0.png');
 
 const blurProgram            = new Program(blurVertexShader, blurShader);
@@ -1069,47 +1060,60 @@ const gradienSubtractProgram = new Program(baseVertexShader, gradientSubtractSha
 
 const displayMaterial = new Material(baseVertexShader, displayShaderSource);
 
-function initFramebuffers () {
+function createFramebuffers (prev?: Framebuffers): Framebuffers {
     let simRes = getResolution(config.SIM_RESOLUTION);
     let dyeRes = getResolution(config.DYE_RESOLUTION);
 
     const texType = ext.halfFloatTexType;
-    // TODO(ts): guard null texture formats instead of non-null assertions
-    const rgba    = ext.formatRGBA!;
-    const rg      = ext.formatRG!;
-    const r       = ext.formatR!;
+    const rgba    = ext.formatRGBA;
+    const rg      = ext.formatRG;
+    const r       = ext.formatR;
     const filtering = ext.supportLinearFiltering ? gl.LINEAR : gl.NEAREST;
 
     gl.disable(gl.BLEND);
 
-    if (dye == null)
-        dye = createDoubleFBO(dyeRes.width, dyeRes.height, rgba.internalFormat, rgba.format, texType, filtering);
-    else
-        dye = resizeDoubleFBO(dye, dyeRes.width, dyeRes.height, rgba.internalFormat, rgba.format, texType, filtering);
+    const dye = prev == null
+        ? createDoubleFBO(dyeRes.width, dyeRes.height, rgba.internalFormat, rgba.format, texType, filtering)
+        : resizeDoubleFBO(prev.dye, dyeRes.width, dyeRes.height, rgba.internalFormat, rgba.format, texType, filtering);
 
-    if (velocity == null)
-        velocity = createDoubleFBO(simRes.width, simRes.height, rg.internalFormat, rg.format, texType, filtering);
-    else
-        velocity = resizeDoubleFBO(velocity, simRes.width, simRes.height, rg.internalFormat, rg.format, texType, filtering);
+    const velocity = prev == null
+        ? createDoubleFBO(simRes.width, simRes.height, rg.internalFormat, rg.format, texType, filtering)
+        : resizeDoubleFBO(prev.velocity, simRes.width, simRes.height, rg.internalFormat, rg.format, texType, filtering);
 
-    divergence = createFBO      (simRes.width, simRes.height, r.internalFormat, r.format, texType, gl.NEAREST);
-    curl       = createFBO      (simRes.width, simRes.height, r.internalFormat, r.format, texType, gl.NEAREST);
-    pressure   = createDoubleFBO(simRes.width, simRes.height, r.internalFormat, r.format, texType, gl.NEAREST);
+    const divergence = createFBO      (simRes.width, simRes.height, r.internalFormat, r.format, texType, gl.NEAREST);
+    const curl       = createFBO      (simRes.width, simRes.height, r.internalFormat, r.format, texType, gl.NEAREST);
+    const pressure   = createDoubleFBO(simRes.width, simRes.height, r.internalFormat, r.format, texType, gl.NEAREST);
 
-    initBloomFramebuffers();
-    initSunraysFramebuffers();
+    const { bloom, bloomFramebuffers } = createBloomFramebuffers();
+    const { sunrays, sunraysTemp } = createSunraysFramebuffers();
+
+    return {
+        dye,
+        velocity,
+        divergence,
+        curl,
+        pressure,
+        bloom,
+        bloomFramebuffers,
+        sunrays,
+        sunraysTemp
+    };
 }
 
-function initBloomFramebuffers () {
+function initFramebuffers () {
+    fbos = createFramebuffers(fbos);
+}
+
+function createBloomFramebuffers (): { bloom: FBO; bloomFramebuffers: FBO[] } {
     let res = getResolution(config.BLOOM_RESOLUTION);
 
     const texType = ext.halfFloatTexType;
-    const rgba = ext.formatRGBA!; // TODO(ts): guard null formatRGBA
+    const rgba = ext.formatRGBA;
     const filtering = ext.supportLinearFiltering ? gl.LINEAR : gl.NEAREST;
 
-    bloom = createFBO(res.width, res.height, rgba.internalFormat, rgba.format, texType, filtering);
+    const bloom = createFBO(res.width, res.height, rgba.internalFormat, rgba.format, texType, filtering);
+    const bloomFramebuffers: FBO[] = [];
 
-    bloomFramebuffers.length = 0;
     for (let i = 0; i < config.BLOOM_ITERATIONS; i++)
     {
         let width = res.width >> (i + 1);
@@ -1120,17 +1124,21 @@ function initBloomFramebuffers () {
         let fbo = createFBO(width, height, rgba.internalFormat, rgba.format, texType, filtering);
         bloomFramebuffers.push(fbo);
     }
+
+    return { bloom, bloomFramebuffers };
 }
 
-function initSunraysFramebuffers () {
+function createSunraysFramebuffers (): { sunrays: FBO; sunraysTemp: FBO } {
     let res = getResolution(config.SUNRAYS_RESOLUTION);
 
     const texType = ext.halfFloatTexType;
-    const r = ext.formatR!; // TODO(ts): guard null formatR
+    const r = ext.formatR;
     const filtering = ext.supportLinearFiltering ? gl.LINEAR : gl.NEAREST;
 
-    sunrays     = createFBO(res.width, res.height, r.internalFormat, r.format, texType, filtering);
-    sunraysTemp = createFBO(res.width, res.height, r.internalFormat, r.format, texType, filtering);
+    return {
+        sunrays:     createFBO(res.width, res.height, r.internalFormat, r.format, texType, filtering),
+        sunraysTemp: createFBO(res.width, res.height, r.internalFormat, r.format, texType, filtering)
+    };
 }
 
 function createFBO (w: number, h: number, internalFormat: number, format: number, type: number, param: number): FBO {
@@ -1257,84 +1265,96 @@ function updateKeywords () {
 }
 
 updateKeywords();
-initFramebuffers();
-// TODO(ts): replace parseInt(number) with Math.floor(...)
-multipleSplats(parseInt((Math.random() * 20) as any) + 5);
+let fbos = createFramebuffers();
+startGUI();
+multipleSplats(Math.floor(Math.random() * 20) + 5);
+
+function createSimpleArc (name: string, durationRange: [number, number], step: () => number): ArcDef {
+    return {
+        name,
+        durationRange,
+        create (): ActiveArc {
+            return {
+                isBusy: () => false,
+                step
+            };
+        }
+    };
+}
 
 function createDragBurstArc (opts: DragBurstArcOptions): ArcDef {
     return {
         name: opts.name,
         durationRange: opts.durationRange,
-        init (): DragBurstState {
-            return { pendingDrags: 0, burstIndex: 0, hues: null };
-        },
-        isBusy (state: DragBurstState) {
-            return state.pendingDrags > 0;
-        },
-        update (state: DragBurstState) {
-            if (state.pendingDrags === 0) {
-                state.pendingDrags = randInt(opts.countRange[0], opts.countRange[1]);
-                state.burstIndex = 0;
-                state.hues = opts.makePalette(state.pendingDrags);
-            }
+        create (): ActiveArc {
+            let pendingDrags = 0;
+            let burstIndex = 0;
+            let hues: number[] = [];
 
-            const hue = state.hues![state.burstIndex++]; // TODO(ts): initialize hues to [] instead of null
-            activeStrokes.push(makeRandomDragStroke(hue, opts.strokeDuration, opts.distRange, opts.forceScale, opts.gain));
-            state.pendingDrags--;
+            return {
+                isBusy: () => pendingDrags > 0,
+                step () {
+                    if (pendingDrags === 0) {
+                        pendingDrags = randInt(opts.countRange[0], opts.countRange[1]);
+                        burstIndex = 0;
+                        hues = opts.makePalette(pendingDrags);
+                    }
 
-            return state.pendingDrags > 0
-                ? randRange(opts.staggerRange[0], opts.staggerRange[1])
-                : randRange(opts.restRange[0], opts.restRange[1]);
+                    const hue = hues[burstIndex++];
+                    activeStrokes.push(makeRandomDragStroke(hue, opts.strokeDuration, opts.distRange, opts.forceScale, opts.gain));
+                    pendingDrags--;
+
+                    return pendingDrags > 0
+                        ? randRange(opts.staggerRange[0], opts.staggerRange[1])
+                        : randRange(opts.restRange[0], opts.restRange[1]);
+                }
+            };
         }
     };
 }
 
 const CONTINUOUS_ARCS: ArcDef[] = [
-    {
-        name: 'spiral',
-        durationRange: [14, 24],
-        update () {
-            const { sx, sy } = getAspectScales();
-            const rMin = randRange(0.03, 0.06);
-            const rMax = randRange(0.22, 0.34);
-            const driftX = randRange(-0.06, 0.06);
-            const driftY = randRange(-0.06, 0.06);
-            const marginX = Math.min((rMax + 0.015) * sx + Math.abs(driftX) + 0.04, 0.48);
-            const marginY = Math.min((rMax + 0.015) * sy + Math.abs(driftY) + 0.04, 0.48);
-            const cx = randRange(marginX, 1 - marginX);
-            const cy = randRange(marginY, 1 - marginY);
-            const arms = Math.random() < 0.45 ? 2 : 1;
-            const dir = Math.random() < 0.5 ? 1 : -1;
-            const turns = randRange(1.8, 3.2);
-            const inward = Math.random() < 0.4;
-            const r0 = inward ? rMax : rMin;
-            const r1 = inward ? rMin : rMax;
-            const startAngle = Math.random() * Math.PI * 2;
-            const duration = randRange(2.6, 4.5);
-            const baseHue = Math.random();
-            const hueSpeed = randRange(0.06, 0.14);
+    createSimpleArc('spiral', [14, 24], () => {
+        const { sx, sy } = getAspectScales();
+        const rMin = randRange(0.03, 0.06);
+        const rMax = randRange(0.22, 0.34);
+        const driftX = randRange(-0.06, 0.06);
+        const driftY = randRange(-0.06, 0.06);
+        const marginX = Math.min((rMax + 0.015) * sx + Math.abs(driftX) + 0.04, 0.48);
+        const marginY = Math.min((rMax + 0.015) * sy + Math.abs(driftY) + 0.04, 0.48);
+        const cx = randRange(marginX, 1 - marginX);
+        const cy = randRange(marginY, 1 - marginY);
+        const arms = Math.random() < 0.45 ? 2 : 1;
+        const dir = Math.random() < 0.5 ? 1 : -1;
+        const turns = randRange(1.8, 3.2);
+        const inward = Math.random() < 0.4;
+        const r0 = inward ? rMax : rMin;
+        const r1 = inward ? rMin : rMax;
+        const startAngle = Math.random() * Math.PI * 2;
+        const duration = randRange(2.6, 4.5);
+        const baseHue = Math.random();
+        const hueSpeed = randRange(0.06, 0.14);
 
-            for (let i = 0; i < arms; i++) {
-                const armOffset = (i * Math.PI * 2) / arms;
-                const armHue = wrapHue(baseHue + i * 0.5);
-                activeStrokes.push(createStroke({
-                    duration,
-                    hue: armHue,
-                    hueSpeed,
-                    forceScale: 0.9,
-                    gain: 1.05,
-                    sample (u, out) {
-                        const angle = startAngle + armOffset + dir * turns * Math.PI * 2 * u;
-                        const r = r0 + (r1 - r0) * u + 0.015 * Math.sin(u * Math.PI * 6);
-                        out.x = cx + driftX * u + Math.cos(angle) * r * sx;
-                        out.y = cy + driftY * u + Math.sin(angle) * r * sy;
-                    }
-                }));
-            }
-
-            return duration + randRange(0.9, 2.0);
+        for (let i = 0; i < arms; i++) {
+            const armOffset = (i * Math.PI * 2) / arms;
+            const armHue = wrapHue(baseHue + i * 0.5);
+            activeStrokes.push(createStroke({
+                duration,
+                hue: armHue,
+                hueSpeed,
+                forceScale: 0.9,
+                gain: 1.05,
+                sample (u, out) {
+                    const angle = startAngle + armOffset + dir * turns * Math.PI * 2 * u;
+                    const r = r0 + (r1 - r0) * u + 0.015 * Math.sin(u * Math.PI * 6);
+                    out.x = cx + driftX * u + Math.cos(angle) * r * sx;
+                    out.y = cy + driftY * u + Math.sin(angle) * r * sy;
+                }
+            }));
         }
-    },
+
+        return duration + randRange(0.9, 2.0);
+    }),
     createDragBurstArc({
         name: 'flurry',
         durationRange: [16, 26],
@@ -1369,100 +1389,88 @@ const CONTINUOUS_ARCS: ArcDef[] = [
             return [h, wrapHue(h + randRange(0.35, 0.65))];
         }
     }),
-    {
-        name: 'collider',
-        durationRange: [14, 22],
-        update () {
-            const { sx, sy } = getAspectScales();
-            const radius = randRange(0.22, 0.34);
-            const marginX = Math.min(radius * sx + 0.05, 0.48);
-            const marginY = Math.min(radius * sy + 0.05, 0.48);
-            const cx = randRange(marginX, 1 - marginX);
-            const cy = randRange(marginY, 1 - marginY);
-            const count = randInt(2, 4);
-            const baseAngle = Math.random() * Math.PI * 2;
-            const baseHue = Math.random();
-            const duration = randRange(0.55, 0.90);
-            const swirlSign = Math.random() < 0.5 ? 1 : -1;
+    createSimpleArc('collider', [14, 22], () => {
+        const { sx, sy } = getAspectScales();
+        const radius = randRange(0.22, 0.34);
+        const marginX = Math.min(radius * sx + 0.05, 0.48);
+        const marginY = Math.min(radius * sy + 0.05, 0.48);
+        const cx = randRange(marginX, 1 - marginX);
+        const cy = randRange(marginY, 1 - marginY);
+        const count = randInt(2, 4);
+        const baseAngle = Math.random() * Math.PI * 2;
+        const baseHue = Math.random();
+        const duration = randRange(0.55, 0.90);
+        const swirlSign = Math.random() < 0.5 ? 1 : -1;
 
-            for (let i = 0; i < count; i++) {
-                const angle = baseAngle + (i * Math.PI * 2) / count;
-                const x0 = cx + Math.cos(angle) * radius * sx;
-                const y0 = cy + Math.sin(angle) * radius * sy;
-                const overshoot = randRange(0.02, 0.07);
-                const x1 = cx - Math.cos(angle) * overshoot * sx;
-                const y1 = cy - Math.sin(angle) * overshoot * sy;
-                const bend = swirlSign * radius * randRange(0.10, 0.25);
-                const ctrlX = (x0 + x1) * 0.5 - Math.sin(angle) * bend * sx;
-                const ctrlY = (y0 + y1) * 0.5 + Math.cos(angle) * bend * sy;
-                const hue = wrapHue(baseHue + i / count);
+        for (let i = 0; i < count; i++) {
+            const angle = baseAngle + (i * Math.PI * 2) / count;
+            const x0 = cx + Math.cos(angle) * radius * sx;
+            const y0 = cy + Math.sin(angle) * radius * sy;
+            const overshoot = randRange(0.02, 0.07);
+            const x1 = cx - Math.cos(angle) * overshoot * sx;
+            const y1 = cy - Math.sin(angle) * overshoot * sy;
+            const bend = swirlSign * radius * randRange(0.10, 0.25);
+            const ctrlX = (x0 + x1) * 0.5 - Math.sin(angle) * bend * sx;
+            const ctrlY = (y0 + y1) * 0.5 + Math.cos(angle) * bend * sy;
+            const hue = wrapHue(baseHue + i / count);
 
-                activeStrokes.push(createCurvedDragStroke(x0, y0, ctrlX, ctrlY, x1, y1, {
-                    duration,
-                    hue,
-                    hueSpeed: 0.04,
-                    forceScale: 1.15,
-                    gain: 1.15
-                }));
-            }
-
-            return duration + randRange(2.4, 4.2);
-        }
-    },
-    {
-        name: 'ribbon',
-        durationRange: [14, 22],
-        update () {
-            const ratios = [[1, 2], [2, 3], [3, 2], [3, 4], [1, 3], [2, 1]];
-            const [fx, fy] = ratios[randInt(0, ratios.length - 1)];
-            const phaseX = Math.random() * Math.PI * 2;
-            const phaseY = Math.random() * Math.PI * 2;
-            const ampX = randRange(0.30, 0.42);
-            const ampY = randRange(0.28, 0.40);
-            const cycles = randRange(0.75, 1.25);
-            const duration = randRange(5.0, 8.2);
-
-            activeStrokes.push(createStroke({
+            activeStrokes.push(createCurvedDragStroke(x0, y0, ctrlX, ctrlY, x1, y1, {
                 duration,
-                hue: Math.random(),
-                hueSpeed: randRange(0.08, 0.18),
-                forceScale: 0.85,
-                gain: 1.0,
-                sample (u, out) {
-                    const theta = u * Math.PI * 2 * cycles;
-                    out.x = 0.5 + Math.sin(theta * fx + phaseX) * ampX;
-                    out.y = 0.5 + Math.sin(theta * fy + phaseY) * ampY;
-                }
+                hue,
+                hueSpeed: 0.04,
+                forceScale: 1.15,
+                gain: 1.15
             }));
-
-            return duration + randRange(0.8, 1.6);
         }
-    },
-    {
-        name: 'fireworks',
-        durationRange: [12, 20],
-        update () {
-            if (Math.random() < 0.7) {
-                const bursts = Math.random() < 0.35 ? 2 : 1;
-                const { sx, sy } = getAspectScales();
-                const marginX = clamp(0.08 * sx + 0.08, 0.12, 0.42);
-                const marginY = clamp(0.08 * sy + 0.08, 0.12, 0.42);
-                for (let b = 0; b < bursts; b++) {
-                    spawnRadialStarburst(
-                        randRange(marginX, 1 - marginX),
-                        randRange(marginY, 1 - marginY),
-                        randInt(5, 8),
-                        Math.random(),
-                        Math.random() < 0.35
-                    );
-                }
-            } else {
-                splatStack.push(randInt(5, 10));
+
+        return duration + randRange(2.4, 4.2);
+    }),
+    createSimpleArc('ribbon', [14, 22], () => {
+        const ratios = [[1, 2], [2, 3], [3, 2], [3, 4], [1, 3], [2, 1]];
+        const [fx, fy] = ratios[randInt(0, ratios.length - 1)];
+        const phaseX = Math.random() * Math.PI * 2;
+        const phaseY = Math.random() * Math.PI * 2;
+        const ampX = randRange(0.30, 0.42);
+        const ampY = randRange(0.28, 0.40);
+        const cycles = randRange(0.75, 1.25);
+        const duration = randRange(5.0, 8.2);
+
+        activeStrokes.push(createStroke({
+            duration,
+            hue: Math.random(),
+            hueSpeed: randRange(0.08, 0.18),
+            forceScale: 0.85,
+            gain: 1.0,
+            sample (u, out) {
+                const theta = u * Math.PI * 2 * cycles;
+                out.x = 0.5 + Math.sin(theta * fx + phaseX) * ampX;
+                out.y = 0.5 + Math.sin(theta * fy + phaseY) * ampY;
             }
+        }));
 
-            return randRange(1.5, 3.2);
+        return duration + randRange(0.8, 1.6);
+    }),
+    createSimpleArc('fireworks', [12, 20], () => {
+        if (Math.random() < 0.7) {
+            const bursts = Math.random() < 0.35 ? 2 : 1;
+            const { sx, sy } = getAspectScales();
+            const marginX = clamp(0.08 * sx + 0.08, 0.12, 0.42);
+            const marginY = clamp(0.08 * sy + 0.08, 0.12, 0.42);
+            for (let b = 0; b < bursts; b++) {
+                spawnRadialStarburst(
+                    randRange(marginX, 1 - marginX),
+                    randRange(marginY, 1 - marginY),
+                    randInt(5, 8),
+                    Math.random(),
+                    Math.random() < 0.35
+                );
+            }
+        } else {
+            splatStack.push(randInt(5, 10));
         }
-    }
+
+        return randRange(1.5, 3.2);
+    })
 ];
 
 const strokePosScratch = { x: 0, y: 0 };
@@ -1594,8 +1602,7 @@ function spawnRadialStarburst (cx: number, cy: number, count: number, baseHue: n
 }
 
 function triggerRandomSplats () {
-    // TODO(ts): replace parseInt(number) with Math.floor(...)
-    splatStack.push(parseInt((Math.random() * 20) as any) + 5);
+    splatStack.push(Math.floor(Math.random() * 20) + 5);
 }
 
 function resetContinuousRandomSplats () {
@@ -1611,12 +1618,11 @@ function startNextContinuousArc () {
     lastContinuousArcIndex = idx;
 
     const def = CONTINUOUS_ARCS[idx];
-    const state = def.init ? def.init() : null;
+    const arc = def.create();
     continuousArc = {
-        def,
+        arc,
         remaining: randRange(def.durationRange[0], def.durationRange[1]),
-        cooldown: def.update(state),
-        state
+        cooldown: arc.step()
     };
 }
 
@@ -1668,13 +1674,11 @@ function updateContinuousRandomSplats (dt: number) {
     continuousArc.remaining -= dt;
     continuousArc.cooldown -= dt;
 
-    const def = continuousArc.def;
-    const isBusy = def.isBusy ? def.isBusy(continuousArc.state) : false;
-    if (continuousArc.cooldown <= 0 && (isBusy || continuousArc.remaining > 0))
-        continuousArc.cooldown = def.update(continuousArc.state);
+    const arc = continuousArc.arc;
+    if (continuousArc.cooldown <= 0 && (arc.isBusy() || continuousArc.remaining > 0))
+        continuousArc.cooldown = arc.step();
 
-    const stillBusy = def.isBusy ? def.isBusy(continuousArc.state) : false;
-    if (continuousArc.remaining <= 0 && !stillBusy && activeStrokes.length === 0) {
+    if (continuousArc.remaining <= 0 && !arc.isBusy() && activeStrokes.length === 0) {
         continuousArc = null;
         continuousArcHandoffTimer = randRange(0.6, 1.6);
     }
@@ -1704,8 +1708,9 @@ function updateColors (dt: number) {
 }
 
 function applyInputs () {
-    if (splatStack.length > 0)
-        multipleSplats(splatStack.pop()!); // TODO(ts): narrow pop() result instead of non-null assertion
+    const splatAmount = splatStack.pop();
+    if (splatAmount !== undefined)
+        multipleSplats(splatAmount);
 
     pointers.forEach(p => {
         if (p.moved) {
@@ -1716,6 +1721,7 @@ function applyInputs () {
 }
 
 function step (dt: number) {
+    const { velocity, curl, divergence, pressure, dye } = fbos;
     gl.disable(gl.BLEND);
 
     curlProgram.bind();
@@ -1782,10 +1788,10 @@ function step (dt: number) {
 
 function render (target: FBO | null) {
     if (config.BLOOM)
-        applyBloom(dye.read, bloom);
+        applyBloom(fbos.dye.read, fbos.bloom);
     if (config.SUNRAYS) {
-        applySunrays(dye.read, dye.write, sunrays);
-        blur(sunrays, sunraysTemp, 1);
+        applySunrays(fbos.dye.read, fbos.dye.write, fbos.sunrays);
+        blur(fbos.sunrays, fbos.sunraysTemp, 1);
     }
 
     if (target == null || !config.TRANSPARENT) {
@@ -1823,19 +1829,20 @@ function drawDisplay (target: FBO | null) {
     if (config.SHADING)
         gl.uniform2f(displayMaterial.uniforms.texelSize, 1.0 / width, 1.0 / height);
     gl.uniform1f(displayMaterial.uniforms.maxBrightness, config.MAX_BRIGHTNESS);
-    gl.uniform1i(displayMaterial.uniforms.uTexture, dye.read.attach(0));
+    gl.uniform1i(displayMaterial.uniforms.uTexture, fbos.dye.read.attach(0));
     if (config.BLOOM) {
-        gl.uniform1i(displayMaterial.uniforms.uBloom, bloom.attach(1));
+        gl.uniform1i(displayMaterial.uniforms.uBloom, fbos.bloom.attach(1));
         gl.uniform1i(displayMaterial.uniforms.uDithering, ditheringTexture.attach(2));
         let scale = getTextureScale(ditheringTexture, width, height);
         gl.uniform2f(displayMaterial.uniforms.ditherScale, scale.x, scale.y);
     }
     if (config.SUNRAYS)
-        gl.uniform1i(displayMaterial.uniforms.uSunrays, sunrays.attach(3));
+        gl.uniform1i(displayMaterial.uniforms.uSunrays, fbos.sunrays.attach(3));
     blit(target);
 }
 
 function applyBloom (source: FBO, destination: FBO) {
+    const { bloomFramebuffers } = fbos;
     if (bloomFramebuffers.length < 2)
         return;
 
@@ -1906,7 +1913,7 @@ function blur (target: FBO, temp: FBO, iterations: number) {
     }
 }
 
-function splatPointer (pointer: PointerData) {
+function splatPointer (pointer: Pointer) {
     let dx = pointer.deltaX * config.SPLAT_FORCE;
     let dy = pointer.deltaY * config.SPLAT_FORCE;
     splat(pointer.texcoordX, pointer.texcoordY, dx, dy, pointer.color);
@@ -1927,6 +1934,7 @@ function multipleSplats (amount: number) {
 }
 
 function splat (x: number, y: number, dx: number, dy: number, color: RGBColor) {
+    const { velocity, dye } = fbos;
     gl.disable(gl.BLEND);
     splatProgram.bind();
     gl.uniform1i(splatProgram.uniforms.uTarget, velocity.read.attach(0));
@@ -1953,10 +1961,8 @@ function correctRadius (radius: number): number {
 canvas.addEventListener('mousedown', e => {
     let posX = scaleByPixelRatio(e.offsetX);
     let posY = scaleByPixelRatio(e.offsetY);
-    let pointer = pointers.find(p => p.id == -1);
-    if (pointer == null)
-        pointer = new (pointerPrototype as any)(); // TODO(ts): use new Pointer()
-    updatePointerDownData(pointer!, -1, posX, posY); // TODO(ts): remove ! once pointer is narrowed via new Pointer()
+    let pointer = pointers.find(p => p.id == -1) ?? new Pointer();
+    updatePointerDownData(pointer, -1, posX, posY);
 });
 
 canvas.addEventListener('mousemove', e => {
@@ -1975,7 +1981,7 @@ canvas.addEventListener('touchstart', e => {
     e.preventDefault();
     const touches = e.targetTouches;
     while (touches.length >= pointers.length)
-        pointers.push(new (pointerPrototype as any)()); // TODO(ts): use new Pointer()
+        pointers.push(new Pointer());
     for (let i = 0; i < touches.length; i++) {
         let posX = scaleByPixelRatio(touches[i].pageX);
         let posY = scaleByPixelRatio(touches[i].pageY);
@@ -2012,7 +2018,7 @@ window.addEventListener('keydown', e => {
         triggerRandomSplats();
 });
 
-function updatePointerDownData (pointer: PointerData, id: number, posX: number, posY: number) {
+function updatePointerDownData (pointer: Pointer, id: number, posX: number, posY: number) {
     pointer.id = id;
     pointer.down = true;
     pointer.moved = false;
@@ -2025,7 +2031,7 @@ function updatePointerDownData (pointer: PointerData, id: number, posX: number, 
     pointer.color = generateColor();
 }
 
-function updatePointerMoveData (pointer: PointerData, posX: number, posY: number) {
+function updatePointerMoveData (pointer: Pointer, posX: number, posY: number) {
     pointer.prevTexcoordX = pointer.texcoordX;
     pointer.prevTexcoordY = pointer.texcoordY;
     pointer.texcoordX = posX / canvas.width;
@@ -2035,7 +2041,7 @@ function updatePointerMoveData (pointer: PointerData, posX: number, posY: number
     pointer.moved = Math.abs(pointer.deltaX) > 0 || Math.abs(pointer.deltaY) > 0;
 }
 
-function updatePointerUpData (pointer: PointerData) {
+function updatePointerUpData (pointer: Pointer) {
     pointer.down = false;
 }
 
@@ -2060,13 +2066,12 @@ function generateColor (): RGBColor {
 }
 
 function HSVtoRGB (h: number, s: number, v: number, out?: RGBColor): RGBColor {
-    // TODO(ts): initialize r/g/b or add default switch branch instead of definite-assignment assertions
-    let r!: number, g!: number, b!: number, i: number, f: number, p: number, q: number, t: number;
-    i = Math.floor(h * 6);
-    f = h * 6 - i;
-    p = v * (1 - s);
-    q = v * (1 - f * s);
-    t = v * (1 - (1 - f) * s);
+    let r = 0, g = 0, b = 0;
+    let i = Math.floor(h * 6);
+    let f = h * 6 - i;
+    let p = v * (1 - s);
+    let q = v * (1 - f * s);
+    let t = v * (1 - (1 - f) * s);
 
     switch (i % 6) {
         case 0: r = v, g = t, b = p; break;

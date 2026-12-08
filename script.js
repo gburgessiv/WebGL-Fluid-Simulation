@@ -567,6 +567,19 @@ const displayShaderSource = `
         return max(1.055 * pow(color, vec3(0.416666667)) - 0.055, vec3(0));
     }
 
+    vec4 softCap (vec3 color) {
+        color = clamp(color, vec3(0.0), vec3(1e4));
+        float peak = max(color.r, max(color.g, color.b));
+        const float knee = 0.55;
+        const float maxBrightness = 0.88;
+        if (peak <= knee)
+            return vec4(color, peak);
+        float headroom = maxBrightness - knee;
+        float over = peak - knee;
+        float compressed = knee + headroom * (over / (over + headroom));
+        return vec4(color * (compressed / peak), compressed);
+    }
+
     void main () {
         vec3 c = texture2D(uTexture, vUv).rgb;
 
@@ -606,8 +619,7 @@ const displayShaderSource = `
         c += bloom;
     #endif
 
-        float a = max(c.r, max(c.g, c.b));
-        gl_FragColor = vec4(c, a);
+        gl_FragColor = softCap(c);
     }
 `;
 
@@ -625,7 +637,9 @@ const bloomPrefilterShader = compileShader(gl.FRAGMENT_SHADER, `
         float br = max(c.r, max(c.g, c.b));
         float rq = clamp(br - curve.x, 0.0, curve.y);
         rq = curve.z * rq * rq;
-        c *= max(rq, br - threshold) / max(br, 0.0001);
+        float scale = max(rq, br - threshold) / max(br, 0.0001);
+        float bloomBr = max(br * scale, 0.0);
+        c *= scale / (1.0 + bloomBr * 0.5);
         gl_FragColor = vec4(c, 0.0);
     }
 `);

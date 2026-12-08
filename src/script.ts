@@ -26,6 +26,119 @@ SOFTWARE.
 
 // Simulation section
 
+interface RGBColor {
+    r: number;
+    g: number;
+    b: number;
+}
+
+interface TextureFormat {
+    internalFormat: number;
+    format: number;
+}
+
+interface WebGLExtensions {
+    formatRGBA: TextureFormat | null;
+    formatRG: TextureFormat | null;
+    formatR: TextureFormat | null;
+    halfFloatTexType: number;
+    supportLinearFiltering: OES_texture_float_linear | OES_texture_half_float_linear | null;
+}
+
+interface FBO {
+    texture: WebGLTexture | null;
+    fbo: WebGLFramebuffer | null;
+    width: number;
+    height: number;
+    texelSizeX: number;
+    texelSizeY: number;
+    attach(id: number): number;
+}
+
+interface DoubleFBO {
+    width: number;
+    height: number;
+    texelSizeX: number;
+    texelSizeY: number;
+    read: FBO;
+    write: FBO;
+    swap(): void;
+}
+
+interface DitheringTexture {
+    texture: WebGLTexture | null;
+    width: number;
+    height: number;
+    attach(id: number): number;
+}
+
+interface PointerData {
+    id: number;
+    texcoordX: number;
+    texcoordY: number;
+    prevTexcoordX: number;
+    prevTexcoordY: number;
+    deltaX: number;
+    deltaY: number;
+    down: boolean;
+    moved: boolean;
+    color: any; // TODO(ts): pointerPrototype initializes color to [30, 0, 300] array before generateColor() assigns RGBColor
+}
+
+interface StrokePoint {
+    x: number;
+    y: number;
+}
+
+interface StrokeOptions {
+    duration: number;
+    hue: number;
+    hueSpeed: number;
+    forceScale: number;
+    gain: number;
+    sample(u: number, out: StrokePoint): void;
+}
+
+interface Stroke extends StrokeOptions {
+    elapsed: number;
+    prevX: number;
+    prevY: number;
+}
+
+interface DragBurstState {
+    pendingDrags: number;
+    burstIndex: number;
+    hues: number[] | null;
+}
+
+interface DragBurstArcOptions {
+    name: string;
+    durationRange: [number, number];
+    countRange: [number, number];
+    strokeDuration: [number, number];
+    distRange: [number, number];
+    forceScale: number;
+    gain: number;
+    staggerRange: [number, number];
+    restRange: [number, number];
+    makePalette(count: number): number[];
+}
+
+interface ArcDef {
+    name: string;
+    durationRange: [number, number];
+    init?(): any; // TODO(ts): strongly type per-arc state instead of any
+    isBusy?(state: any): boolean; // TODO(ts): strongly type per-arc state instead of any
+    update(state: any): number; // TODO(ts): strongly type per-arc state instead of any
+}
+
+interface ContinuousArcInstance {
+    def: ArcDef;
+    remaining: number;
+    cooldown: number;
+    state: any; // TODO(ts): strongly type per-arc state instead of any
+}
+
 const canvas = document.getElementsByTagName('canvas')[0];
 resizeCanvas();
 
@@ -59,7 +172,8 @@ let config = {
     SUNRAYS_WEIGHT: 1.0,
 }
 
-function pointerPrototype () {
+// TODO(ts): convert pointerPrototype constructor function to a Pointer class with RGBColor
+function pointerPrototype (this: any) {
     this.id = -1;
     this.texcoordX = 0;
     this.texcoordY = 0;
@@ -72,13 +186,13 @@ function pointerPrototype () {
     this.color = [30, 0, 300];
 }
 
-let pointers = [];
-let splatStack = [];
-let continuousArc = null;
+let pointers: PointerData[] = [];
+let splatStack: number[] = [];
+let continuousArc: ContinuousArcInstance | null = null;
 let continuousArcHandoffTimer = 0.0;
 let lastContinuousArcIndex = -1;
-let activeStrokes = [];
-pointers.push(new pointerPrototype());
+let activeStrokes: Stroke[] = [];
+pointers.push(new (pointerPrototype as any)()); // TODO(ts): use new Pointer()
 
 const { gl, ext } = getWebGLContext(canvas);
 
@@ -94,15 +208,16 @@ if (!ext.supportLinearFiltering) {
 
 startGUI();
 
-function getWebGLContext (canvas) {
+function getWebGLContext (canvas: HTMLCanvasElement): { gl: any; ext: WebGLExtensions } {
     const params = { alpha: true, depth: false, stencil: false, antialias: false, preserveDrawingBuffer: false };
 
-    let gl = canvas.getContext('webgl2', params);
+    // TODO(ts): narrow WebGL2RenderingContext | WebGLRenderingContext and guard null gl/halfFloat
+    let gl: any = canvas.getContext('webgl2', params);
     const isWebGL2 = !!gl;
     if (!isWebGL2)
         gl = canvas.getContext('webgl', params) || canvas.getContext('experimental-webgl', params);
 
-    let halfFloat;
+    let halfFloat: any;
     let supportLinearFiltering;
     if (isWebGL2) {
         gl.getExtension('EXT_color_buffer_float');
@@ -114,10 +229,10 @@ function getWebGLContext (canvas) {
 
     gl.clearColor(0.0, 0.0, 0.0, 1.0);
 
-    const halfFloatTexType = isWebGL2 ? gl.HALF_FLOAT : halfFloat.HALF_FLOAT_OES;
-    let formatRGBA;
-    let formatRG;
-    let formatR;
+    const halfFloatTexType: number = isWebGL2 ? gl.HALF_FLOAT : halfFloat.HALF_FLOAT_OES;
+    let formatRGBA: TextureFormat | null;
+    let formatRG: TextureFormat | null;
+    let formatR: TextureFormat | null;
 
     if (isWebGL2)
     {
@@ -144,7 +259,8 @@ function getWebGLContext (canvas) {
     };
 }
 
-function getSupportedFormat (gl, internalFormat, format, type)
+// TODO(ts): type gl as WebGL2RenderingContext | WebGLRenderingContext
+function getSupportedFormat (gl: any, internalFormat: number, format: number, type: number): TextureFormat | null
 {
     if (!supportRenderTextureFormat(gl, internalFormat, format, type))
     {
@@ -165,7 +281,8 @@ function getSupportedFormat (gl, internalFormat, format, type)
     }
 }
 
-function supportRenderTextureFormat (gl, internalFormat, format, type) {
+// TODO(ts): type gl as WebGL2RenderingContext | WebGLRenderingContext
+function supportRenderTextureFormat (gl: any, internalFormat: number, format: number, type: number): boolean {
     let texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -219,16 +336,18 @@ function startGUI () {
         gui.close();
 }
 
-function isMobile () {
+function isMobile (): boolean {
     return /Mobi|Android/i.test(navigator.userAgent);
 }
 
 function captureScreenshot () {
     let res = getResolution(config.CAPTURE_RESOLUTION);
-    let target = createFBO(res.width, res.height, ext.formatRGBA.internalFormat, ext.formatRGBA.format, ext.halfFloatTexType, gl.NEAREST);
+    // TODO(ts): guard null ext.formatRGBA
+    let target = createFBO(res.width, res.height, ext.formatRGBA!.internalFormat, ext.formatRGBA!.format, ext.halfFloatTexType, gl.NEAREST);
     render(target);
 
-    let texture = framebufferToTexture(target);
+    // TODO(ts): split Float32Array and Uint8Array variables instead of reusing texture
+    let texture: any = framebufferToTexture(target);
     texture = normalizeTexture(texture, target.width, target.height);
 
     let captureCanvas = textureToCanvas(texture, target.width, target.height);
@@ -237,7 +356,7 @@ function captureScreenshot () {
     URL.revokeObjectURL(datauri);
 }
 
-function framebufferToTexture (target) {
+function framebufferToTexture (target: FBO): Float32Array {
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
     let length = target.width * target.height * 4;
     let texture = new Float32Array(length);
@@ -245,7 +364,7 @@ function framebufferToTexture (target) {
     return texture;
 }
 
-function normalizeTexture (texture, width, height) {
+function normalizeTexture (texture: Float32Array, width: number, height: number): Uint8Array {
     let result = new Uint8Array(texture.length);
     let id = 0;
     for (let i = height - 1; i >= 0; i--) {
@@ -261,17 +380,17 @@ function normalizeTexture (texture, width, height) {
     return result;
 }
 
-function clamp (input, min, max) {
+function clamp (input: number, min: number, max: number): number {
     return Math.min(Math.max(input, min), max);
 }
 
-function clamp01 (input) {
+function clamp01 (input: number): number {
     return clamp(input, 0, 1);
 }
 
-function textureToCanvas (texture, width, height) {
+function textureToCanvas (texture: Uint8Array, width: number, height: number): HTMLCanvasElement {
     let captureCanvas = document.createElement('canvas');
-    let ctx = captureCanvas.getContext('2d');
+    let ctx = captureCanvas.getContext('2d')!; // TODO(ts): guard null 2d context
     captureCanvas.width = width;
     captureCanvas.height = height;
 
@@ -282,7 +401,7 @@ function textureToCanvas (texture, width, height) {
     return captureCanvas;
 }
 
-function downloadURI (filename, uri) {
+function downloadURI (filename: string, uri: string) {
     let link = document.createElement('a');
     link.download = filename;
     link.href = uri;
@@ -292,7 +411,13 @@ function downloadURI (filename, uri) {
 }
 
 class Material {
-    constructor (vertexShader, fragmentShaderSource) {
+    vertexShader: WebGLShader;
+    fragmentShaderSource: string;
+    programs: any; // TODO(ts): replace array-as-map with Record<number, WebGLProgram>
+    activeProgram: WebGLProgram | null;
+    uniforms: any; // TODO(ts): replace array-as-map with Record<string, WebGLUniformLocation | null>
+
+    constructor (vertexShader: WebGLShader, fragmentShaderSource: string) {
         this.vertexShader = vertexShader;
         this.fragmentShaderSource = fragmentShaderSource;
         this.programs = [];
@@ -300,7 +425,7 @@ class Material {
         this.uniforms = [];
     }
 
-    setKeywords (keywords) {
+    setKeywords (keywords: string[]) {
         let hash = 0;
         for (let i = 0; i < keywords.length; i++)
             hash += hashCode(keywords[i]);
@@ -325,7 +450,10 @@ class Material {
 }
 
 class Program {
-    constructor (vertexShader, fragmentShader) {
+    uniforms: any; // TODO(ts): type as Record<string, WebGLUniformLocation | null>
+    program: WebGLProgram;
+
+    constructor (vertexShader: WebGLShader, fragmentShader: WebGLShader) {
         this.uniforms = {};
         this.program = createProgram(vertexShader, fragmentShader);
         this.uniforms = getUniforms(this.program);
@@ -336,7 +464,8 @@ class Program {
     }
 }
 
-function createProgram (vertexShader, fragmentShader) {
+// TODO(ts): guard null return from gl.createProgram()
+function createProgram (vertexShader: WebGLShader, fragmentShader: WebGLShader): WebGLProgram {
     let program = gl.createProgram();
     gl.attachShader(program, vertexShader);
     gl.attachShader(program, fragmentShader);
@@ -348,8 +477,9 @@ function createProgram (vertexShader, fragmentShader) {
     return program;
 }
 
-function getUniforms (program) {
-    let uniforms = [];
+function getUniforms (program: WebGLProgram): any {
+    // TODO(ts): replace array-as-map with Record<string, WebGLUniformLocation | null> and guard null getActiveUniform
+    let uniforms: any = [];
     let uniformCount = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
     for (let i = 0; i < uniformCount; i++) {
         let uniformName = gl.getActiveUniform(program, i).name;
@@ -358,7 +488,8 @@ function getUniforms (program) {
     return uniforms;
 }
 
-function compileShader (type, source, keywords) {
+// TODO(ts): guard null return from gl.createShader()
+function compileShader (type: number, source: string, keywords?: string[] | null): WebGLShader {
     source = addKeywords(source, keywords);
 
     const shader = gl.createShader(type);
@@ -371,7 +502,7 @@ function compileShader (type, source, keywords) {
     return shader;
 };
 
-function addKeywords (source, keywords) {
+function addKeywords (source: string, keywords?: string[] | null): string {
     if (keywords == null) return source;
     let keywordsString = '';
     keywords.forEach(keyword => {
@@ -878,7 +1009,7 @@ const blit = (() => {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.enableVertexAttribArray(0);
 
-    return (target, clear = false) => {
+    return (target: FBO | null, clear = false) => {
         if (target == null)
         {
             gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
@@ -905,15 +1036,16 @@ function CHECK_FRAMEBUFFER_STATUS () {
         console.trace("Framebuffer error: " + status);
 }
 
-let dye;
-let velocity;
-let divergence;
-let curl;
-let pressure;
-let bloom;
-let bloomFramebuffers = [];
-let sunrays;
-let sunraysTemp;
+// TODO(ts): avoid definite-assignment assertions on FBO globals initialized in initFramebuffers()
+let dye!: DoubleFBO;
+let velocity!: DoubleFBO;
+let divergence!: FBO;
+let curl!: FBO;
+let pressure!: DoubleFBO;
+let bloom!: FBO;
+let bloomFramebuffers: FBO[] = [];
+let sunrays!: FBO;
+let sunraysTemp!: FBO;
 
 let ditheringTexture = createTextureAsync('LDR_LLL1_0.png');
 
@@ -942,9 +1074,10 @@ function initFramebuffers () {
     let dyeRes = getResolution(config.DYE_RESOLUTION);
 
     const texType = ext.halfFloatTexType;
-    const rgba    = ext.formatRGBA;
-    const rg      = ext.formatRG;
-    const r       = ext.formatR;
+    // TODO(ts): guard null texture formats instead of non-null assertions
+    const rgba    = ext.formatRGBA!;
+    const rg      = ext.formatRG!;
+    const r       = ext.formatR!;
     const filtering = ext.supportLinearFiltering ? gl.LINEAR : gl.NEAREST;
 
     gl.disable(gl.BLEND);
@@ -971,7 +1104,7 @@ function initBloomFramebuffers () {
     let res = getResolution(config.BLOOM_RESOLUTION);
 
     const texType = ext.halfFloatTexType;
-    const rgba = ext.formatRGBA;
+    const rgba = ext.formatRGBA!; // TODO(ts): guard null formatRGBA
     const filtering = ext.supportLinearFiltering ? gl.LINEAR : gl.NEAREST;
 
     bloom = createFBO(res.width, res.height, rgba.internalFormat, rgba.format, texType, filtering);
@@ -993,14 +1126,14 @@ function initSunraysFramebuffers () {
     let res = getResolution(config.SUNRAYS_RESOLUTION);
 
     const texType = ext.halfFloatTexType;
-    const r = ext.formatR;
+    const r = ext.formatR!; // TODO(ts): guard null formatR
     const filtering = ext.supportLinearFiltering ? gl.LINEAR : gl.NEAREST;
 
     sunrays     = createFBO(res.width, res.height, r.internalFormat, r.format, texType, filtering);
     sunraysTemp = createFBO(res.width, res.height, r.internalFormat, r.format, texType, filtering);
 }
 
-function createFBO (w, h, internalFormat, format, type, param) {
+function createFBO (w: number, h: number, internalFormat: number, format: number, type: number, param: number): FBO {
     gl.activeTexture(gl.TEXTURE0);
     let texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -1026,7 +1159,7 @@ function createFBO (w, h, internalFormat, format, type, param) {
         height: h,
         texelSizeX,
         texelSizeY,
-        attach (id) {
+        attach (id: number) {
             gl.activeTexture(gl.TEXTURE0 + id);
             gl.bindTexture(gl.TEXTURE_2D, texture);
             return id;
@@ -1034,7 +1167,7 @@ function createFBO (w, h, internalFormat, format, type, param) {
     };
 }
 
-function createDoubleFBO (w, h, internalFormat, format, type, param) {
+function createDoubleFBO (w: number, h: number, internalFormat: number, format: number, type: number, param: number): DoubleFBO {
     let fbo1 = createFBO(w, h, internalFormat, format, type, param);
     let fbo2 = createFBO(w, h, internalFormat, format, type, param);
 
@@ -1046,13 +1179,13 @@ function createDoubleFBO (w, h, internalFormat, format, type, param) {
         get read () {
             return fbo1;
         },
-        set read (value) {
+        set read (value: FBO) {
             fbo1 = value;
         },
         get write () {
             return fbo2;
         },
-        set write (value) {
+        set write (value: FBO) {
             fbo2 = value;
         },
         swap () {
@@ -1063,7 +1196,7 @@ function createDoubleFBO (w, h, internalFormat, format, type, param) {
     }
 }
 
-function resizeFBO (target, w, h, internalFormat, format, type, param) {
+function resizeFBO (target: FBO, w: number, h: number, internalFormat: number, format: number, type: number, param: number): FBO {
     let newFBO = createFBO(w, h, internalFormat, format, type, param);
     copyProgram.bind();
     gl.uniform1i(copyProgram.uniforms.uTexture, target.attach(0));
@@ -1071,7 +1204,7 @@ function resizeFBO (target, w, h, internalFormat, format, type, param) {
     return newFBO;
 }
 
-function resizeDoubleFBO (target, w, h, internalFormat, format, type, param) {
+function resizeDoubleFBO (target: DoubleFBO, w: number, h: number, internalFormat: number, format: number, type: number, param: number): DoubleFBO {
     if (target.width == w && target.height == h)
         return target;
     target.read = resizeFBO(target.read, w, h, internalFormat, format, type, param);
@@ -1083,7 +1216,7 @@ function resizeDoubleFBO (target, w, h, internalFormat, format, type, param) {
     return target;
 }
 
-function createTextureAsync (url) {
+function createTextureAsync (url: string): DitheringTexture {
     let texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -1092,11 +1225,11 @@ function createTextureAsync (url) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255]));
 
-    let obj = {
+    let obj: DitheringTexture = {
         texture,
         width: 1,
         height: 1,
-        attach (id) {
+        attach (id: number) {
             gl.activeTexture(gl.TEXTURE0 + id);
             gl.bindTexture(gl.TEXTURE_2D, texture);
             return id;
@@ -1116,7 +1249,7 @@ function createTextureAsync (url) {
 }
 
 function updateKeywords () {
-    let displayKeywords = [];
+    let displayKeywords: string[] = [];
     if (config.SHADING) displayKeywords.push("SHADING");
     if (config.BLOOM) displayKeywords.push("BLOOM");
     if (config.SUNRAYS) displayKeywords.push("SUNRAYS");
@@ -1125,26 +1258,27 @@ function updateKeywords () {
 
 updateKeywords();
 initFramebuffers();
-multipleSplats(parseInt(Math.random() * 20) + 5);
+// TODO(ts): replace parseInt(number) with Math.floor(...)
+multipleSplats(parseInt((Math.random() * 20) as any) + 5);
 
-function createDragBurstArc (opts) {
+function createDragBurstArc (opts: DragBurstArcOptions): ArcDef {
     return {
         name: opts.name,
         durationRange: opts.durationRange,
-        init () {
+        init (): DragBurstState {
             return { pendingDrags: 0, burstIndex: 0, hues: null };
         },
-        isBusy (state) {
+        isBusy (state: DragBurstState) {
             return state.pendingDrags > 0;
         },
-        update (state) {
+        update (state: DragBurstState) {
             if (state.pendingDrags === 0) {
                 state.pendingDrags = randInt(opts.countRange[0], opts.countRange[1]);
                 state.burstIndex = 0;
                 state.hues = opts.makePalette(state.pendingDrags);
             }
 
-            const hue = state.hues[state.burstIndex++];
+            const hue = state.hues![state.burstIndex++]; // TODO(ts): initialize hues to [] instead of null
             activeStrokes.push(makeRandomDragStroke(hue, opts.strokeDuration, opts.distRange, opts.forceScale, opts.gain));
             state.pendingDrags--;
 
@@ -1155,7 +1289,7 @@ function createDragBurstArc (opts) {
     };
 }
 
-const CONTINUOUS_ARCS = [
+const CONTINUOUS_ARCS: ArcDef[] = [
     {
         name: 'spiral',
         durationRange: [14, 24],
@@ -1351,7 +1485,7 @@ function update () {
     requestAnimationFrame(update);
 }
 
-function calcDeltaTime () {
+function calcDeltaTime (): number {
     let now = performance.now();
     let dt = (now - lastUpdateTime) / 1000;
     dt = clamp(dt, 0, 0.016666);
@@ -1359,24 +1493,24 @@ function calcDeltaTime () {
     return dt;
 }
 
-function randRange (min, max) {
+function randRange (min: number, max: number): number {
     return min + Math.random() * (max - min);
 }
 
-function randInt (min, max) {
+function randInt (min: number, max: number): number {
     return min + Math.floor(Math.random() * (max - min + 1));
 }
 
-function wrapHue (hue) {
+function wrapHue (hue: number): number {
     return ((hue % 1) + 1) % 1;
 }
 
-function getAspectScales () {
+function getAspectScales (): { sx: number; sy: number } {
     const aspect = canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : 1;
     return aspect > 1 ? { sx: 1 / aspect, sy: 1 } : { sx: 1, sy: aspect };
 }
 
-function makeHueColor (hue, gain, out) {
+function makeHueColor (hue: number, gain: number, out?: RGBColor): RGBColor {
     const c = HSVtoRGB(wrapHue(hue), 1.0, 1.0, out);
     const scale = 0.15 * gain;
     c.r *= scale;
@@ -1385,7 +1519,7 @@ function makeHueColor (hue, gain, out) {
     return c;
 }
 
-function createStroke (opts) {
+function createStroke (opts: StrokeOptions): Stroke {
     opts.sample(0, strokePosScratch);
     return {
         elapsed: 0,
@@ -1400,7 +1534,7 @@ function createStroke (opts) {
     };
 }
 
-function createCurvedDragStroke (x0, y0, cx, cy, x1, y1, opts) {
+function createCurvedDragStroke (x0: number, y0: number, cx: number, cy: number, x1: number, y1: number, opts: Omit<StrokeOptions, 'sample'>): Stroke {
     return createStroke({
         duration: opts.duration,
         hue: opts.hue,
@@ -1415,7 +1549,7 @@ function createCurvedDragStroke (x0, y0, cx, cy, x1, y1, opts) {
     });
 }
 
-function makeRandomDragStroke (hue, durationRange, distRange, forceScale, gain) {
+function makeRandomDragStroke (hue: number, durationRange: [number, number], distRange: [number, number], forceScale: number, gain: number): Stroke {
     const x0 = randRange(0.12, 0.88);
     const y0 = randRange(0.12, 0.88);
     let angle = Math.random() * Math.PI * 2;
@@ -1444,7 +1578,7 @@ function makeRandomDragStroke (hue, durationRange, distRange, forceScale, gain) 
     });
 }
 
-function spawnRadialStarburst (cx, cy, count, baseHue, rainbow) {
+function spawnRadialStarburst (cx: number, cy: number, count: number, baseHue: number, rainbow: boolean) {
     const { sx, sy } = getAspectScales();
     const startAngle = Math.random() * Math.PI * 2;
     for (let i = 0; i < count; i++) {
@@ -1460,7 +1594,8 @@ function spawnRadialStarburst (cx, cy, count, baseHue, rainbow) {
 }
 
 function triggerRandomSplats () {
-    splatStack.push(parseInt(Math.random() * 20) + 5);
+    // TODO(ts): replace parseInt(number) with Math.floor(...)
+    splatStack.push(parseInt((Math.random() * 20) as any) + 5);
 }
 
 function resetContinuousRandomSplats () {
@@ -1485,7 +1620,7 @@ function startNextContinuousArc () {
     };
 }
 
-function stepActiveStrokes (dt) {
+function stepActiveStrokes (dt: number) {
     if (dt <= 0 || activeStrokes.length === 0)
         return;
 
@@ -1517,7 +1652,7 @@ function stepActiveStrokes (dt) {
     activeStrokes.length = writeIdx;
 }
 
-function updateContinuousRandomSplats (dt) {
+function updateContinuousRandomSplats (dt: number) {
     if (!config.CONTINUOUS_RANDOM_SPLATS || config.PAUSED)
         return;
 
@@ -1545,7 +1680,7 @@ function updateContinuousRandomSplats (dt) {
     }
 }
 
-function resizeCanvas () {
+function resizeCanvas (): boolean {
     let width = scaleByPixelRatio(canvas.clientWidth);
     let height = scaleByPixelRatio(canvas.clientHeight);
     if (canvas.width != width || canvas.height != height) {
@@ -1556,7 +1691,7 @@ function resizeCanvas () {
     return false;
 }
 
-function updateColors (dt) {
+function updateColors (dt: number) {
     if (!config.COLORFUL) return;
 
     colorUpdateTimer += dt * config.COLOR_UPDATE_SPEED;
@@ -1570,7 +1705,7 @@ function updateColors (dt) {
 
 function applyInputs () {
     if (splatStack.length > 0)
-        multipleSplats(splatStack.pop());
+        multipleSplats(splatStack.pop()!); // TODO(ts): narrow pop() result instead of non-null assertion
 
     pointers.forEach(p => {
         if (p.moved) {
@@ -1580,7 +1715,7 @@ function applyInputs () {
     });
 }
 
-function step (dt) {
+function step (dt: number) {
     gl.disable(gl.BLEND);
 
     curlProgram.bind();
@@ -1645,7 +1780,7 @@ function step (dt) {
     dye.swap();
 }
 
-function render (target) {
+function render (target: FBO | null) {
     if (config.BLOOM)
         applyBloom(dye.read, bloom);
     if (config.SUNRAYS) {
@@ -1668,19 +1803,19 @@ function render (target) {
     drawDisplay(target);
 }
 
-function drawColor (target, color) {
+function drawColor (target: FBO | null, color: RGBColor) {
     colorProgram.bind();
     gl.uniform4f(colorProgram.uniforms.color, color.r, color.g, color.b, 1);
     blit(target);
 }
 
-function drawCheckerboard (target) {
+function drawCheckerboard (target: FBO | null) {
     checkerboardProgram.bind();
     gl.uniform1f(checkerboardProgram.uniforms.aspectRatio, canvas.width / canvas.height);
     blit(target);
 }
 
-function drawDisplay (target) {
+function drawDisplay (target: FBO | null) {
     let width = target == null ? gl.drawingBufferWidth : target.width;
     let height = target == null ? gl.drawingBufferHeight : target.height;
 
@@ -1700,7 +1835,7 @@ function drawDisplay (target) {
     blit(target);
 }
 
-function applyBloom (source, destination) {
+function applyBloom (source: FBO, destination: FBO) {
     if (bloomFramebuffers.length < 2)
         return;
 
@@ -1746,7 +1881,7 @@ function applyBloom (source, destination) {
     blit(destination);
 }
 
-function applySunrays (source, mask, destination) {
+function applySunrays (source: FBO, mask: FBO, destination: FBO) {
     gl.disable(gl.BLEND);
     sunraysMaskProgram.bind();
     gl.uniform1i(sunraysMaskProgram.uniforms.uTexture, source.attach(0));
@@ -1758,7 +1893,7 @@ function applySunrays (source, mask, destination) {
     blit(destination);
 }
 
-function blur (target, temp, iterations) {
+function blur (target: FBO, temp: FBO, iterations: number) {
     blurProgram.bind();
     for (let i = 0; i < iterations; i++) {
         gl.uniform2f(blurProgram.uniforms.texelSize, target.texelSizeX, 0.0);
@@ -1771,13 +1906,13 @@ function blur (target, temp, iterations) {
     }
 }
 
-function splatPointer (pointer) {
+function splatPointer (pointer: PointerData) {
     let dx = pointer.deltaX * config.SPLAT_FORCE;
     let dy = pointer.deltaY * config.SPLAT_FORCE;
     splat(pointer.texcoordX, pointer.texcoordY, dx, dy, pointer.color);
 }
 
-function multipleSplats (amount) {
+function multipleSplats (amount: number) {
     for (let i = 0; i < amount; i++) {
         const color = generateColor();
         color.r *= 10.0;
@@ -1791,7 +1926,7 @@ function multipleSplats (amount) {
     }
 }
 
-function splat (x, y, dx, dy, color) {
+function splat (x: number, y: number, dx: number, dy: number, color: RGBColor) {
     gl.disable(gl.BLEND);
     splatProgram.bind();
     gl.uniform1i(splatProgram.uniforms.uTarget, velocity.read.attach(0));
@@ -1808,7 +1943,7 @@ function splat (x, y, dx, dy, color) {
     dye.swap();
 }
 
-function correctRadius (radius) {
+function correctRadius (radius: number): number {
     let aspectRatio = canvas.width / canvas.height;
     if (aspectRatio > 1)
         radius *= aspectRatio;
@@ -1820,8 +1955,8 @@ canvas.addEventListener('mousedown', e => {
     let posY = scaleByPixelRatio(e.offsetY);
     let pointer = pointers.find(p => p.id == -1);
     if (pointer == null)
-        pointer = new pointerPrototype();
-    updatePointerDownData(pointer, -1, posX, posY);
+        pointer = new (pointerPrototype as any)(); // TODO(ts): use new Pointer()
+    updatePointerDownData(pointer!, -1, posX, posY); // TODO(ts): remove ! once pointer is narrowed via new Pointer()
 });
 
 canvas.addEventListener('mousemove', e => {
@@ -1840,7 +1975,7 @@ canvas.addEventListener('touchstart', e => {
     e.preventDefault();
     const touches = e.targetTouches;
     while (touches.length >= pointers.length)
-        pointers.push(new pointerPrototype());
+        pointers.push(new (pointerPrototype as any)()); // TODO(ts): use new Pointer()
     for (let i = 0; i < touches.length; i++) {
         let posX = scaleByPixelRatio(touches[i].pageX);
         let posY = scaleByPixelRatio(touches[i].pageY);
@@ -1877,7 +2012,7 @@ window.addEventListener('keydown', e => {
         triggerRandomSplats();
 });
 
-function updatePointerDownData (pointer, id, posX, posY) {
+function updatePointerDownData (pointer: PointerData, id: number, posX: number, posY: number) {
     pointer.id = id;
     pointer.down = true;
     pointer.moved = false;
@@ -1890,7 +2025,7 @@ function updatePointerDownData (pointer, id, posX, posY) {
     pointer.color = generateColor();
 }
 
-function updatePointerMoveData (pointer, posX, posY) {
+function updatePointerMoveData (pointer: PointerData, posX: number, posY: number) {
     pointer.prevTexcoordX = pointer.texcoordX;
     pointer.prevTexcoordY = pointer.texcoordY;
     pointer.texcoordX = posX / canvas.width;
@@ -1900,23 +2035,23 @@ function updatePointerMoveData (pointer, posX, posY) {
     pointer.moved = Math.abs(pointer.deltaX) > 0 || Math.abs(pointer.deltaY) > 0;
 }
 
-function updatePointerUpData (pointer) {
+function updatePointerUpData (pointer: PointerData) {
     pointer.down = false;
 }
 
-function correctDeltaX (delta) {
+function correctDeltaX (delta: number): number {
     let aspectRatio = canvas.width / canvas.height;
     if (aspectRatio < 1) delta *= aspectRatio;
     return delta;
 }
 
-function correctDeltaY (delta) {
+function correctDeltaY (delta: number): number {
     let aspectRatio = canvas.width / canvas.height;
     if (aspectRatio > 1) delta /= aspectRatio;
     return delta;
 }
 
-function generateColor () {
+function generateColor (): RGBColor {
     let c = HSVtoRGB(Math.random(), 1.0, 1.0);
     c.r *= 0.15;
     c.g *= 0.15;
@@ -1924,8 +2059,9 @@ function generateColor () {
     return c;
 }
 
-function HSVtoRGB (h, s, v, out) {
-    let r, g, b, i, f, p, q, t;
+function HSVtoRGB (h: number, s: number, v: number, out?: RGBColor): RGBColor {
+    // TODO(ts): initialize r/g/b or add default switch branch instead of definite-assignment assertions
+    let r!: number, g!: number, b!: number, i: number, f: number, p: number, q: number, t: number;
     i = Math.floor(h * 6);
     f = h * 6 - i;
     p = v * (1 - s);
@@ -1955,7 +2091,7 @@ function HSVtoRGB (h, s, v, out) {
     };
 }
 
-function normalizeColor (input) {
+function normalizeColor (input: RGBColor): RGBColor {
     let output = {
         r: input.r / 255,
         g: input.g / 255,
@@ -1964,13 +2100,13 @@ function normalizeColor (input) {
     return output;
 }
 
-function wrap (value, min, max) {
+function wrap (value: number, min: number, max: number): number {
     let range = max - min;
     if (range == 0) return min;
     return (value - min) % range + min;
 }
 
-function getResolution (resolution) {
+function getResolution (resolution: number): { width: number; height: number } {
     let aspectRatio = gl.drawingBufferWidth / gl.drawingBufferHeight;
     if (aspectRatio < 1)
         aspectRatio = 1.0 / aspectRatio;
@@ -1984,19 +2120,19 @@ function getResolution (resolution) {
         return { width: min, height: max };
 }
 
-function getTextureScale (texture, width, height) {
+function getTextureScale (texture: DitheringTexture, width: number, height: number): { x: number; y: number } {
     return {
         x: width / texture.width,
         y: height / texture.height
     };
 }
 
-function scaleByPixelRatio (input) {
+function scaleByPixelRatio (input: number): number {
     let pixelRatio = window.devicePixelRatio || 1;
     return Math.floor(input * pixelRatio);
 }
 
-function hashCode (s) {
+function hashCode (s: string): number {
     if (s.length == 0) return 0;
     let hash = 0;
     for (let i = 0; i < s.length; i++) {

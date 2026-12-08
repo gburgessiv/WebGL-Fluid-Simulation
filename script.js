@@ -101,7 +101,10 @@ function pointerPrototype () {
 
 let pointers = [];
 let splatStack = [];
-let continuousSplatTimer = 0.0;
+let continuousArc = null;
+let continuousArcHandoffTimer = 0.0;
+let lastContinuousArcIndex = -1;
+let activeStrokes = [];
 pointers.push(new pointerPrototype());
 
 const { gl, ext } = getWebGLContext(canvas);
@@ -224,10 +227,7 @@ function startGUI () {
 
     gui.add({ fun: triggerRandomSplats }, 'fun').name('Random splats');
 
-    let continuousRandomSplats = gui.add(config, 'CONTINUOUS_RANDOM_SPLATS').name('Continuous random splats').onChange(enabled => {
-        if (enabled)
-            continuousSplatTimer = 0.0;
-    });
+    let continuousRandomSplats = gui.add(config, 'CONTINUOUS_RANDOM_SPLATS').name('Continuous random splats').onChange(resetContinuousRandomSplats);
     continuousRandomSplats.__li.classList.add('wideLabel');
 
     let bloomFolder = gui.addFolder('Bloom');
@@ -330,8 +330,12 @@ function normalizeTexture (texture, width, height) {
     return result;
 }
 
+function clamp (input, min, max) {
+    return Math.min(Math.max(input, min), max);
+}
+
 function clamp01 (input) {
-    return Math.min(Math.max(input, 0), 1);
+    return clamp(input, 0, 1);
 }
 
 function textureToCanvas (texture, width, height) {
@@ -1192,17 +1196,223 @@ updateKeywords();
 initFramebuffers();
 multipleSplats(parseInt(Math.random() * 20) + 5);
 
+function createDragBurstArc (opts) {
+    return {
+        name: opts.name,
+        durationRange: opts.durationRange,
+        init () {
+            return { pendingDrags: 0, burstIndex: 0, hues: null };
+        },
+        isBusy (state) {
+            return state.pendingDrags > 0;
+        },
+        update (state) {
+            if (state.pendingDrags === 0) {
+                state.pendingDrags = randInt(opts.countRange[0], opts.countRange[1]);
+                state.burstIndex = 0;
+                state.hues = opts.makePalette(state.pendingDrags);
+            }
+
+            const hue = state.hues[state.burstIndex++];
+            activeStrokes.push(makeRandomDragStroke(hue, opts.strokeDuration, opts.distRange, opts.forceScale, opts.gain));
+            state.pendingDrags--;
+
+            return state.pendingDrags > 0
+                ? randRange(opts.staggerRange[0], opts.staggerRange[1])
+                : randRange(opts.restRange[0], opts.restRange[1]);
+        }
+    };
+}
+
+const CONTINUOUS_ARCS = [
+    {
+        name: 'spiral',
+        durationRange: [14, 24],
+        update () {
+            const { sx, sy } = getAspectScales();
+            const rMin = randRange(0.03, 0.06);
+            const rMax = randRange(0.22, 0.34);
+            const driftX = randRange(-0.06, 0.06);
+            const driftY = randRange(-0.06, 0.06);
+            const marginX = Math.min((rMax + 0.015) * sx + Math.abs(driftX) + 0.04, 0.48);
+            const marginY = Math.min((rMax + 0.015) * sy + Math.abs(driftY) + 0.04, 0.48);
+            const cx = randRange(marginX, 1 - marginX);
+            const cy = randRange(marginY, 1 - marginY);
+            const arms = Math.random() < 0.45 ? 2 : 1;
+            const dir = Math.random() < 0.5 ? 1 : -1;
+            const turns = randRange(1.8, 3.2);
+            const inward = Math.random() < 0.4;
+            const r0 = inward ? rMax : rMin;
+            const r1 = inward ? rMin : rMax;
+            const startAngle = Math.random() * Math.PI * 2;
+            const duration = randRange(2.6, 4.5);
+            const baseHue = Math.random();
+            const hueSpeed = randRange(0.06, 0.14);
+
+            for (let i = 0; i < arms; i++) {
+                const armOffset = (i * Math.PI * 2) / arms;
+                const armHue = wrapHue(baseHue + i * 0.5);
+                activeStrokes.push(createStroke({
+                    duration,
+                    hue: armHue,
+                    hueSpeed,
+                    forceScale: 0.9,
+                    gain: 1.05,
+                    sample (u, out) {
+                        const angle = startAngle + armOffset + dir * turns * Math.PI * 2 * u;
+                        const r = r0 + (r1 - r0) * u + 0.015 * Math.sin(u * Math.PI * 6);
+                        out.x = cx + driftX * u + Math.cos(angle) * r * sx;
+                        out.y = cy + driftY * u + Math.sin(angle) * r * sy;
+                    }
+                }));
+            }
+
+            return duration + randRange(0.9, 2.0);
+        }
+    },
+    createDragBurstArc({
+        name: 'flurry',
+        durationRange: [16, 26],
+        countRange: [6, 10],
+        strokeDuration: [0.35, 0.70],
+        distRange: [0.24, 0.48],
+        forceScale: 1.05,
+        gain: 1.1,
+        staggerRange: [0.09, 0.22],
+        restRange: [3.5, 6.0],
+        makePalette (count) {
+            const baseHue = Math.random();
+            const rainbow = Math.random() < 0.35;
+            const hues = [];
+            for (let i = 0; i < count; i++)
+                hues.push(rainbow ? Math.random() : wrapHue(baseHue + randRange(-0.14, 0.14)));
+            return hues;
+        }
+    }),
+    createDragBurstArc({
+        name: 'duet',
+        durationRange: [18, 28],
+        countRange: [2, 2],
+        strokeDuration: [0.75, 1.25],
+        distRange: [0.32, 0.58],
+        forceScale: 0.95,
+        gain: 1.15,
+        staggerRange: [0.20, 0.55],
+        restRange: [4.0, 5.5],
+        makePalette () {
+            const h = Math.random();
+            return [h, wrapHue(h + randRange(0.35, 0.65))];
+        }
+    }),
+    {
+        name: 'collider',
+        durationRange: [14, 22],
+        update () {
+            const { sx, sy } = getAspectScales();
+            const radius = randRange(0.22, 0.34);
+            const marginX = Math.min(radius * sx + 0.05, 0.48);
+            const marginY = Math.min(radius * sy + 0.05, 0.48);
+            const cx = randRange(marginX, 1 - marginX);
+            const cy = randRange(marginY, 1 - marginY);
+            const count = randInt(2, 4);
+            const baseAngle = Math.random() * Math.PI * 2;
+            const baseHue = Math.random();
+            const duration = randRange(0.55, 0.90);
+            const swirlSign = Math.random() < 0.5 ? 1 : -1;
+
+            for (let i = 0; i < count; i++) {
+                const angle = baseAngle + (i * Math.PI * 2) / count;
+                const x0 = cx + Math.cos(angle) * radius * sx;
+                const y0 = cy + Math.sin(angle) * radius * sy;
+                const overshoot = randRange(0.02, 0.07);
+                const x1 = cx - Math.cos(angle) * overshoot * sx;
+                const y1 = cy - Math.sin(angle) * overshoot * sy;
+                const bend = swirlSign * radius * randRange(0.10, 0.25);
+                const ctrlX = (x0 + x1) * 0.5 - Math.sin(angle) * bend * sx;
+                const ctrlY = (y0 + y1) * 0.5 + Math.cos(angle) * bend * sy;
+                const hue = wrapHue(baseHue + i / count);
+
+                activeStrokes.push(createCurvedDragStroke(x0, y0, ctrlX, ctrlY, x1, y1, {
+                    duration,
+                    hue,
+                    hueSpeed: 0.04,
+                    forceScale: 1.15,
+                    gain: 1.15
+                }));
+            }
+
+            return duration + randRange(2.4, 4.2);
+        }
+    },
+    {
+        name: 'ribbon',
+        durationRange: [14, 22],
+        update () {
+            const ratios = [[1, 2], [2, 3], [3, 2], [3, 4], [1, 3], [2, 1]];
+            const [fx, fy] = ratios[randInt(0, ratios.length - 1)];
+            const phaseX = Math.random() * Math.PI * 2;
+            const phaseY = Math.random() * Math.PI * 2;
+            const ampX = randRange(0.30, 0.42);
+            const ampY = randRange(0.28, 0.40);
+            const cycles = randRange(0.75, 1.25);
+            const duration = randRange(5.0, 8.2);
+
+            activeStrokes.push(createStroke({
+                duration,
+                hue: Math.random(),
+                hueSpeed: randRange(0.08, 0.18),
+                forceScale: 0.85,
+                gain: 1.0,
+                sample (u, out) {
+                    const theta = u * Math.PI * 2 * cycles;
+                    out.x = 0.5 + Math.sin(theta * fx + phaseX) * ampX;
+                    out.y = 0.5 + Math.sin(theta * fy + phaseY) * ampY;
+                }
+            }));
+
+            return duration + randRange(0.8, 1.6);
+        }
+    },
+    {
+        name: 'fireworks',
+        durationRange: [12, 20],
+        update () {
+            if (Math.random() < 0.7) {
+                const bursts = Math.random() < 0.35 ? 2 : 1;
+                const { sx, sy } = getAspectScales();
+                const marginX = clamp(0.08 * sx + 0.08, 0.12, 0.42);
+                const marginY = clamp(0.08 * sy + 0.08, 0.12, 0.42);
+                for (let b = 0; b < bursts; b++) {
+                    spawnRadialStarburst(
+                        randRange(marginX, 1 - marginX),
+                        randRange(marginY, 1 - marginY),
+                        randInt(5, 8),
+                        Math.random(),
+                        Math.random() < 0.35
+                    );
+                }
+            } else {
+                splatStack.push(randInt(5, 10));
+            }
+
+            return randRange(1.5, 3.2);
+        }
+    }
+];
+
+const strokePosScratch = { x: 0, y: 0 };
+const strokeColorScratch = { r: 0, g: 0, b: 0 };
+
 let lastUpdateTime = performance.now();
 let colorUpdateTimer = 0.0;
 update();
 
 function update () {
-    const elapsed = calcDeltaTime();
-    const dt = Math.min(elapsed, 0.016666);
+    const dt = calcDeltaTime();
     if (resizeCanvas())
         initFramebuffers();
     updateColors(dt);
-    updateContinuousRandomSplats(elapsed);
+    updateContinuousRandomSplats(dt);
     applyInputs();
     if (!config.PAUSED)
         step(dt);
@@ -1212,23 +1422,195 @@ function update () {
 
 function calcDeltaTime () {
     let now = performance.now();
-    let elapsed = Math.max(0, (now - lastUpdateTime) / 1000);
+    let dt = (now - lastUpdateTime) / 1000;
+    dt = clamp(dt, 0, 0.016666);
     lastUpdateTime = now;
-    return elapsed;
+    return dt;
+}
+
+function randRange (min, max) {
+    return min + Math.random() * (max - min);
+}
+
+function randInt (min, max) {
+    return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function wrapHue (hue) {
+    return ((hue % 1) + 1) % 1;
+}
+
+function getAspectScales () {
+    const aspect = canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : 1;
+    return aspect > 1 ? { sx: 1 / aspect, sy: 1 } : { sx: 1, sy: aspect };
+}
+
+function makeHueColor (hue, gain, out) {
+    const c = HSVtoRGB(wrapHue(hue), 1.0, 1.0, out);
+    const scale = 0.15 * gain;
+    c.r *= scale;
+    c.g *= scale;
+    c.b *= scale;
+    return c;
+}
+
+function createStroke (opts) {
+    opts.sample(0, strokePosScratch);
+    return {
+        elapsed: 0,
+        duration: Math.max(opts.duration, 0.05),
+        prevX: clamp(strokePosScratch.x, 0.02, 0.98),
+        prevY: clamp(strokePosScratch.y, 0.02, 0.98),
+        hue: opts.hue,
+        hueSpeed: opts.hueSpeed,
+        forceScale: opts.forceScale,
+        gain: opts.gain,
+        sample: opts.sample
+    };
+}
+
+function createCurvedDragStroke (x0, y0, cx, cy, x1, y1, opts) {
+    return createStroke({
+        duration: opts.duration,
+        hue: opts.hue,
+        hueSpeed: opts.hueSpeed,
+        forceScale: opts.forceScale,
+        gain: opts.gain,
+        sample (u, out) {
+            const inv = 1.0 - u;
+            out.x = inv * inv * x0 + 2.0 * inv * u * cx + u * u * x1;
+            out.y = inv * inv * y0 + 2.0 * inv * u * cy + u * u * y1;
+        }
+    });
+}
+
+function makeRandomDragStroke (hue, durationRange, distRange, forceScale, gain) {
+    const x0 = randRange(0.12, 0.88);
+    const y0 = randRange(0.12, 0.88);
+    let angle = Math.random() * Math.PI * 2;
+    const dist = randRange(distRange[0], distRange[1]);
+
+    let x1 = x0 + Math.cos(angle) * dist;
+    let y1 = y0 + Math.sin(angle) * dist;
+    if (x1 < 0.06 || x1 > 0.94 || y1 < 0.06 || y1 > 0.94) {
+        angle += Math.PI;
+        x1 = clamp(x0 + Math.cos(angle) * dist, 0.08, 0.92);
+        y1 = clamp(y0 + Math.sin(angle) * dist, 0.08, 0.92);
+    }
+
+    const bend = randRange(-0.22, 0.22);
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const cx = clamp((x0 + x1) * 0.5 - dy * bend, 0.05, 0.95);
+    const cy = clamp((y0 + y1) * 0.5 + dx * bend, 0.05, 0.95);
+
+    return createCurvedDragStroke(x0, y0, cx, cy, x1, y1, {
+        duration: randRange(durationRange[0], durationRange[1]),
+        hue,
+        hueSpeed: randRange(0.03, 0.10),
+        forceScale,
+        gain
+    });
+}
+
+function spawnRadialStarburst (cx, cy, count, baseHue, rainbow) {
+    const { sx, sy } = getAspectScales();
+    const startAngle = Math.random() * Math.PI * 2;
+    for (let i = 0; i < count; i++) {
+        const angle = startAngle + (i * Math.PI * 2) / count + randRange(-0.18, 0.18);
+        const offset = randRange(0.045, 0.075);
+        const x = clamp(cx + Math.cos(angle) * offset * sx, 0.04, 0.96);
+        const y = clamp(cy + Math.sin(angle) * offset * sy, 0.04, 0.96);
+        const speed = randRange(250, 600);
+        const hue = rainbow ? Math.random() : wrapHue(baseHue + randRange(-0.12, 0.12));
+        const color = makeHueColor(hue, randRange(5.5, 8.5), strokeColorScratch);
+        splat(x, y, Math.cos(angle) * speed, Math.sin(angle) * speed, color);
+    }
 }
 
 function triggerRandomSplats () {
     splatStack.push(parseInt(Math.random() * 20) + 5);
 }
 
+function resetContinuousRandomSplats () {
+    continuousArc = null;
+    continuousArcHandoffTimer = 0.0;
+    activeStrokes.length = 0;
+}
+
+function startNextContinuousArc () {
+    let idx = randInt(0, CONTINUOUS_ARCS.length - 1);
+    if (CONTINUOUS_ARCS.length > 1 && idx === lastContinuousArcIndex)
+        idx = (idx + 1 + randInt(0, CONTINUOUS_ARCS.length - 2)) % CONTINUOUS_ARCS.length;
+    lastContinuousArcIndex = idx;
+
+    const def = CONTINUOUS_ARCS[idx];
+    const state = def.init ? def.init() : null;
+    continuousArc = {
+        def,
+        remaining: randRange(def.durationRange[0], def.durationRange[1]),
+        cooldown: def.update(state),
+        state
+    };
+}
+
+function stepActiveStrokes (dt) {
+    if (dt <= 0 || activeStrokes.length === 0)
+        return;
+
+    let writeIdx = 0;
+    for (let i = 0; i < activeStrokes.length; i++) {
+        const stroke = activeStrokes[i];
+        stroke.elapsed += dt;
+        const t = Math.min(stroke.elapsed / stroke.duration, 1.0);
+        const u = t * t * (3.0 - 2.0 * t);
+        stroke.sample(u, strokePosScratch);
+
+        const x = clamp(strokePosScratch.x, 0.02, 0.98);
+        const y = clamp(strokePosScratch.y, 0.02, 0.98);
+        const dx = correctDeltaX(x - stroke.prevX) * config.SPLAT_FORCE * stroke.forceScale;
+        const dy = correctDeltaY(y - stroke.prevY) * config.SPLAT_FORCE * stroke.forceScale;
+        stroke.prevX = x;
+        stroke.prevY = y;
+
+        if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+            if (config.COLORFUL)
+                stroke.hue = wrapHue(stroke.hue + stroke.hueSpeed * dt);
+            const color = makeHueColor(stroke.hue, stroke.gain * (dt * 60), strokeColorScratch);
+            splat(x, y, dx, dy, color);
+        }
+
+        if (stroke.elapsed < stroke.duration)
+            activeStrokes[writeIdx++] = stroke;
+    }
+    activeStrokes.length = writeIdx;
+}
+
 function updateContinuousRandomSplats (dt) {
     if (!config.CONTINUOUS_RANDOM_SPLATS || config.PAUSED)
         return;
 
-    continuousSplatTimer -= Math.min(dt, 0.25);
-    if (continuousSplatTimer <= 0) {
-        triggerRandomSplats();
-        continuousSplatTimer = 1.0 + Math.random() * 3.0;
+    stepActiveStrokes(dt);
+
+    if (continuousArc == null) {
+        continuousArcHandoffTimer -= dt;
+        if (continuousArcHandoffTimer <= 0)
+            startNextContinuousArc();
+        return;
+    }
+
+    continuousArc.remaining -= dt;
+    continuousArc.cooldown -= dt;
+
+    const def = continuousArc.def;
+    const isBusy = def.isBusy ? def.isBusy(continuousArc.state) : false;
+    if (continuousArc.cooldown <= 0 && (isBusy || continuousArc.remaining > 0))
+        continuousArc.cooldown = def.update(continuousArc.state);
+
+    const stillBusy = def.isBusy ? def.isBusy(continuousArc.state) : false;
+    if (continuousArc.remaining <= 0 && !stillBusy && activeStrokes.length === 0) {
+        continuousArc = null;
+        continuousArcHandoffTimer = randRange(0.6, 1.6);
     }
 }
 
@@ -1479,6 +1861,7 @@ function multipleSplats (amount) {
 }
 
 function splat (x, y, dx, dy, color) {
+    gl.disable(gl.BLEND);
     splatProgram.bind();
     gl.uniform1i(splatProgram.uniforms.uTarget, velocity.read.attach(0));
     gl.uniform1f(splatProgram.uniforms.aspectRatio, canvas.width / canvas.height);
@@ -1610,7 +1993,7 @@ function generateColor () {
     return c;
 }
 
-function HSVtoRGB (h, s, v) {
+function HSVtoRGB (h, s, v, out) {
     let r, g, b, i, f, p, q, t;
     i = Math.floor(h * 6);
     f = h * 6 - i;
@@ -1625,6 +2008,13 @@ function HSVtoRGB (h, s, v) {
         case 3: r = p, g = q, b = v; break;
         case 4: r = t, g = p, b = v; break;
         case 5: r = v, g = p, b = q; break;
+    }
+
+    if (out != null) {
+        out.r = r;
+        out.g = g;
+        out.b = b;
+        return out;
     }
 
     return {

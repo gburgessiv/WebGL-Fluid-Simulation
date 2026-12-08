@@ -67,6 +67,7 @@ let config = {
     CURL: 30,
     SPLAT_RADIUS: 0.25,
     SPLAT_FORCE: 6000,
+    MAX_BRIGHTNESS: 0.88,
     SHADING: true,
     COLORFUL: true,
     COLOR_UPDATE_SPEED: 10,
@@ -216,6 +217,7 @@ function startGUI () {
     gui.add(config, 'PRESSURE', 0.0, 1.0).name('pressure');
     gui.add(config, 'CURL', 0, 50).name('vorticity').step(1);
     gui.add(config, 'SPLAT_RADIUS', 0.01, 1.0).name('splat radius');
+    gui.add(config, 'MAX_BRIGHTNESS', 0.2, 1.0).step(0.01).name('max brightness');
     gui.add(config, 'SHADING').name('shading').onFinishChange(updateKeywords);
     gui.add(config, 'COLORFUL').name('colorful');
     gui.add(config, 'PAUSED').name('paused').listen();
@@ -567,6 +569,7 @@ const displayShaderSource = `
     uniform sampler2D uDithering;
     uniform vec2 ditherScale;
     uniform vec2 texelSize;
+    uniform float maxBrightness;
 
     vec3 linearToGamma (vec3 color) {
         color = max(color, vec3(0));
@@ -576,11 +579,11 @@ const displayShaderSource = `
     vec4 softCap (vec3 color) {
         color = clamp(color, vec3(0.0), vec3(1e4));
         float peak = max(color.r, max(color.g, color.b));
-        const float knee = 0.55;
-        const float maxBrightness = 0.88;
+        float cap = clamp(maxBrightness, 0.01, 1.0);
+        float knee = cap * 0.625;
         if (peak <= knee)
             return vec4(color, peak);
-        float headroom = maxBrightness - knee;
+        float headroom = cap - knee;
         float over = peak - knee;
         float compressed = knee + headroom * (over / (over + headroom));
         return vec4(color * (compressed / peak), compressed);
@@ -1371,6 +1374,7 @@ function drawDisplay (target) {
     displayMaterial.bind();
     if (config.SHADING)
         gl.uniform2f(displayMaterial.uniforms.texelSize, 1.0 / width, 1.0 / height);
+    gl.uniform1f(displayMaterial.uniforms.maxBrightness, config.MAX_BRIGHTNESS);
     gl.uniform1i(displayMaterial.uniforms.uTexture, dye.read.attach(0));
     if (config.BLOOM) {
         gl.uniform1i(displayMaterial.uniforms.uBloom, bloom.attach(1));

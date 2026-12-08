@@ -71,6 +71,7 @@ let config = {
     COLORFUL: true,
     COLOR_UPDATE_SPEED: 10,
     PAUSED: false,
+    CONTINUOUS_RANDOM_SPLATS: false,
     BACK_COLOR: { r: 0, g: 0, b: 0 },
     TRANSPARENT: false,
     BLOOM: true,
@@ -99,6 +100,7 @@ function pointerPrototype () {
 
 let pointers = [];
 let splatStack = [];
+let continuousSplatTimer = 0.0;
 pointers.push(new pointerPrototype());
 
 const { gl, ext } = getWebGLContext(canvas);
@@ -218,9 +220,13 @@ function startGUI () {
     gui.add(config, 'COLORFUL').name('colorful');
     gui.add(config, 'PAUSED').name('paused').listen();
 
-    gui.add({ fun: () => {
-        splatStack.push(parseInt(Math.random() * 20) + 5);
-    } }, 'fun').name('Random splats');
+    gui.add({ fun: triggerRandomSplats }, 'fun').name('Random splats');
+
+    let continuousRandomSplats = gui.add(config, 'CONTINUOUS_RANDOM_SPLATS').name('Continuous random splats').onChange(enabled => {
+        if (enabled)
+            continuousSplatTimer = 0.0;
+    });
+    continuousRandomSplats.__li.classList.add('wideLabel');
 
     let bloomFolder = gui.addFolder('Bloom');
     bloomFolder.add(config, 'BLOOM').name('enabled').onFinishChange(updateKeywords);
@@ -1183,15 +1189,17 @@ updateKeywords();
 initFramebuffers();
 multipleSplats(parseInt(Math.random() * 20) + 5);
 
-let lastUpdateTime = Date.now();
+let lastUpdateTime = performance.now();
 let colorUpdateTimer = 0.0;
 update();
 
 function update () {
-    const dt = calcDeltaTime();
+    const elapsed = calcDeltaTime();
+    const dt = Math.min(elapsed, 0.016666);
     if (resizeCanvas())
         initFramebuffers();
     updateColors(dt);
+    updateContinuousRandomSplats(elapsed);
     applyInputs();
     if (!config.PAUSED)
         step(dt);
@@ -1200,11 +1208,25 @@ function update () {
 }
 
 function calcDeltaTime () {
-    let now = Date.now();
-    let dt = (now - lastUpdateTime) / 1000;
-    dt = Math.min(dt, 0.016666);
+    let now = performance.now();
+    let elapsed = Math.max(0, (now - lastUpdateTime) / 1000);
     lastUpdateTime = now;
-    return dt;
+    return elapsed;
+}
+
+function triggerRandomSplats () {
+    splatStack.push(parseInt(Math.random() * 20) + 5);
+}
+
+function updateContinuousRandomSplats (dt) {
+    if (!config.CONTINUOUS_RANDOM_SPLATS || config.PAUSED)
+        return;
+
+    continuousSplatTimer -= Math.min(dt, 0.25);
+    if (continuousSplatTimer <= 0) {
+        triggerRandomSplats();
+        continuousSplatTimer = 1.0 + Math.random() * 3.0;
+    }
 }
 
 function resizeCanvas () {
@@ -1534,7 +1556,7 @@ window.addEventListener('keydown', e => {
     if (e.code === 'KeyP')
         config.PAUSED = !config.PAUSED;
     if (e.key === ' ')
-        splatStack.push(parseInt(Math.random() * 20) + 5);
+        triggerRandomSplats();
 });
 
 function updatePointerDownData (pointer, id, posX, posY) {
